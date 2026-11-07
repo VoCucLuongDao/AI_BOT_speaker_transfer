@@ -1,0 +1,7 @@
+# Name,   Type, SubType, Offset,   Size,     Flags
+# Flash 4MB. DEBUG_MODE=1 can SPIFFS 'storage' cho file MP3 test;
+# DEBUG_MODE=0 van dung duoc (partition de trong, khong hai gi).
+nvs,      data, nvs,     0x9000,   0x6000,
+phy_init, data, phy,     0xf000,   0x1000,
+factory,  app,  factory, 0x10000,  0x200000,
+storage,  data, spiffs,  0x210000, 0x1F0000,

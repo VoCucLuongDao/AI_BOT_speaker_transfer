@@ -1,0 +1,56 @@
+# Partition table partitions.csv chiem dung 4MB flash (app 2MB + SPIFFS
+# storage ~1.94MB). Phai khai bao dung flash size, neu khong app image header
+# ghi 2MB trong khi partition table tro toi 0x400000.
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+
+# ESP-NOW + Bluetooth Classic coexistence needs more IRAM than the A2DP-only
+# build.  Moving the WiFi hot path to flash frees ~10 KB of IRAM and keeps the
+# link step below the IRAM limit (the generated sdkconfig.esp32dev has the same
+# values; keep them in sync if you ever delete it).
+CONFIG_ESP_WIFI_IRAM_OPT=n
+CONFIG_ESP_WIFI_RX_IRAM_OPT=n
+
+# Bat buoc ghi ro: Kconfig mac dinh TAT BT tren chip classic -> neu thieu cac
+# dong nay, sdkconfig duoc generate se mat toan bo Bluetooth (esp_bt.h loi).
+CONFIG_BT_ENABLED=y
+CONFIG_BT_CONTROLLER_ENABLED=y
+CONFIG_BT_BLUEDROID_ENABLED=y
+CONFIG_BT_CLASSIC_ENABLED=y
+CONFIG_BT_A2DP_ENABLE=y
+CONFIG_BT_AVRCP_ENABLED=y
+CONFIG_BTDM_CTRL_MODE_BR_EDR_ONLY=y
+CONFIG_BT_ACL_CONNECTIONS=1
+
+# Chi dung Bluetooth Classic (A2DP/AVRCP). Tat BLE host stack de giai phong
+# SRAM cho A2DP media buffers - board chi co 320 KB RAM, khong co PSRAM.
+CONFIG_BT_BLE_ENABLED=n
+
+# Tiet kiem heap cho A2DP media buffers (malloc 4112B that bai khi stream).
+# Code khong dung cover art, GATT/Opcodes proxy hay SMP (BLE da tat).
+CONFIG_BT_AVRCP_CT_COVER_ART_ENABLED=y
+CONFIG_BT_GOEPC_ENABLED=n
+CONFIG_BT_SMP_ENABLE=n
+CONFIG_BTDM_CTRL_BR_EDR_MAX_ACL_CONN=1
+CONFIG_BT_ACL_CONNECTIONS=1
+
+# Giam dynamic TX buffer WiFi 32 -> 16: moi buffer ~1.6 KB, tiet kiem ~25 KB
+# heap. TX chi gui status nho nen 16 la du.
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16
+CONFIG_ESP32_WIFI_DYNAMIC_TX_BUFFER_NUM=16
+
+# Opus stream tu S3 chi ~12-24 KB/s (da nen), khong can nhieu RX buffer.
+# Giam RX de giai phong heap cho opus_decoder_create (~40-60 KB).
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=16
+CONFIG_ESP32_WIFI_DYNAMIC_RX_BUFFER_NUM=16
+
+# Giai phong them heap cho BT A2DP media buffers (malloc 4112B fail ->
+# WiFi stack bi bo doi -> SA query timeout -> mat ket noi). Flow control
+# grant da gioi han in-flight ~ ring capacity nen TCP window khong can lon;
+# RX direction chu yeu la TCP recv da duoc flow control.
+CONFIG_LWIP_TCP_TMR_INTERVAL=50
+CONFIG_LWIP_TCP_WND_DEFAULT=3072
+CONFIG_TCP_WND_DEFAULT=3072
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=1536
+CONFIG_TCP_SND_BUF_DEFAULT=1536
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=4
+CONFIG_ESP32_WIFI_STATIC_RX_BUFFER_NUM=4
