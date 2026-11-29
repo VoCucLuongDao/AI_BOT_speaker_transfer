@@ -130,7 +130,8 @@ void cmd_print_devices(void)
  * tu reset s_dev_count=0 truoc khi quet nen ket qua cu khong bi giu lai. */
 void cmd_do_scan(void)
 {
-    if (bt_a2dp_is_connected() || bt_a2dp_is_streaming()) {
+    if (bt_a2dp_is_connected() || bt_a2dp_is_streaming() ||
+        bt_a2dp_state() == BT_A2DP_STATE_CONNECTING) {
         console_printf("Dang ket noi/phat. Chon cm02 2 de ngat truoc khi quet.\r\n");
         return;
     }
@@ -144,6 +145,11 @@ void cmd_do_scan(void)
 
     uint32_t waited = 0;
     while (bt_a2dp_is_scanning() && waited < 40000) {
+        if (bt_link_take_connect_cancel()) {
+            console_printf("\r\nDa huy quet theo yeu cau.\r\n");
+            bt_a2dp_cancel_scan();
+            return;
+        }
         vTaskDelay(pdMS_TO_TICKS(200));
         waited += 200;
         if (waited % 2000 < 200) {
@@ -172,9 +178,13 @@ void cmd_do_scan(void)
                                                  : "devices-empty");
 }
 
-/* Ket noi A2DP toi thiet bi so `dev` (thu toi 3 lan). */
+/* Ket noi A2DP toi thiet bi so `dev` (thu toi 3 lan).
+ * Huy duoc giua chung: S3 gui 'disconnect'/'stop' khi user thoat cm02 ->
+ * bt_link_take_connect_cancel() bao hieu, ta ngat va tra ve false. Lenh
+ * disconnect con nam trong hang se chay tiep sau do (idempotent). */
 bool cmd_connect_device(int dev)
 {
+    bt_link_take_connect_cancel();   /* xoa flag cu con sot */
     if (dev < 0 || dev >= bt_a2dp_device_count()) {
         console_printf("Thiet bi khong hop le. Hay 'devices' de xem so thu tu.\r\n");
         return false;
@@ -191,7 +201,12 @@ bool cmd_connect_device(int dev)
     vTaskDelay(pdMS_TO_TICKS(500));
 
     bool ok = false;
-    for (int attempt = 1; attempt <= 3 && !ok; attempt++) {
+    bool cancelled = false;
+    for (int attempt = 1; attempt <= 3 && !ok && !cancelled; attempt++) {
+        if (bt_link_take_connect_cancel()) {
+            cancelled = true;
+            break;
+        }
         console_printf("Ket noi A2DP toi '%s' [%02x:%02x:%02x:%02x:%02x:%02x] (lan %d/3)",
                        d->name,
                        d->bda[0], d->bda[1], d->bda[2], d->bda[3], d->bda[4], d->bda[5],
@@ -213,6 +228,10 @@ bool cmd_connect_device(int dev)
             if (st == BT_A2DP_STATE_FAILED) {
                 break;
             }
+            if (bt_link_take_connect_cancel()) {
+                cancelled = true;
+                break;
+            }
             vTaskDelay(pdMS_TO_TICKS(250));
             waited += 250;
             if (waited % 1000 == 0) {
@@ -225,15 +244,28 @@ bool cmd_connect_device(int dev)
             s_last_device = dev;
             break;
         }
+        if (cancelled) {
+            break;
+        }
 
         console_printf("\r\n  -> that bai (%s)\r\n", bt_a2dp_state_str());
         bt_a2dp_disconnect();
         if (attempt < 3) {
             console_printf("  Thu lai sau 2 giay...\r\n");
-            vTaskDelay(pdMS_TO_TICKS(2000));
+            for (int i = 0; i < 8 && !cancelled; i++) {
+                vTaskDelay(pdMS_TO_TICKS(250));
+                if (bt_link_take_connect_cancel()) {
+                    cancelled = true;
+                }
+            }
         }
     }
 
+    if (cancelled) {
+        console_printf("Da huy ket noi theo yeu cau.\r\n");
+        bt_a2dp_disconnect();
+        return false;
+    }
     if (!ok) {
         console_printf("KHONG KET NOI DUOC A2DP.\r\n");
         console_printf("Kiem tra:\r\n");

@@ -10,6 +10,7 @@
 
 #include "esp_coexist.h"
 #include "esp_event.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_system.h"
@@ -44,12 +45,14 @@ static QueueHandle_t s_cmd_queue;
 static QueueHandle_t s_tx_queue;
 static TaskHandle_t s_link_task;
 static TaskHandle_t s_network_task;
+static int s_udp_fd = -1;   /* UDP nghe OPUS_DATA tu S3 (port BT_LINK_UDP_PORT) */
 static SemaphoreHandle_t s_tx_mutex;
 static EventGroupHandle_t s_wifi_events;
 static bt_link_command_cb_t s_command_cb;
 static volatile bool s_ready;
 static volatile bool s_connected;
 static bool s_tx_paused;
+static volatile bool s_connect_cancel;
 static TaskHandle_t s_wifi_retry_task;
 static volatile int s_last_wifi_reason = WIFI_REASON_NO_AP_FOUND_LOCAL;
 
@@ -153,6 +156,37 @@ static bool send_packet(int socket, uint8_t type, uint8_t seq, const char *text)
     return send_all(socket, &pkt, sizeof(pkt));
 }
 
+/* Status/heartbeat la du lieu PHU, idempotent va nho (~500B): gui
+ * MSG_DONTWAIT all-or-nothing. EAGAIN (window/S3 dang ban) -> drop goi,
+ * status sau bao lai. KHONG dung send_all blocking: (1) block toi 1s moi
+ * vong lap -> recv TCP bi bo doi -> window khong thoat; (2) send fail
+ * tung khi duoc coi la TCP chet -> dong socket -> S3 thay RST -> reconnect
+ * lien tuc; (3) partial send lam lech framing fixed-record -> S3 huy
+ * packet mai mai. Chi recv()==0/error hoac WiFi rot moi la chet that. */
+static bool send_packet_nb(int socket, uint8_t type, uint8_t seq, const char *text)
+{
+    bt_link_packet_t pkt = {0};
+    pkt.magic = BT_LINK_MAGIC;
+    pkt.version = BT_LINK_VERSION;
+    pkt.type = type;
+    pkt.seq = seq;
+    copy_text(pkt.data.text, sizeof(pkt.data.text), text);
+    pkt.length = (uint16_t)(strlen(pkt.data.text) + 1);
+    const int ret = send(socket, &pkt, sizeof(pkt), MSG_DONTWAIT);
+    if (ret == (int)sizeof(pkt)) {
+        return true;
+    }
+    if (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        return false;   /* drop goi, khong phai loi link */
+    }
+    if (ret > 0) {
+        /* Partial write (rat hiem): bat buoc hoan tat de giu framing. */
+        return send_all(socket, (uint8_t *)&pkt + ret,
+                        sizeof(pkt) - (size_t)ret);
+    }
+    return false;
+}
+
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg;
@@ -227,6 +261,13 @@ static void handle_command(const bt_link_packet_t *pkt)
     link_cmd_t cmd = {0};
     cmd.seq = pkt->seq;
     copy_text(cmd.text, sizeof(cmd.text), pkt->data.text);
+    /* Lenh huy (disconnect/off/stop) phai co hieu luc NGAY, khong doi toi
+     * khi bt_link_task ranh: connect dang chay trong task do co the mat
+     * toi ~45s (3 lan thu). cmd_connect_device poll flag nay de abort. */
+    if (strcmp(cmd.text, "disconnect") == 0 || strcmp(cmd.text, "off") == 0 ||
+        strcmp(cmd.text, "stop") == 0 || strcmp(cmd.text, "opus-stop") == 0) {
+        s_connect_cancel = true;
+    }
     if (xQueueSend(s_cmd_queue, &cmd, 0) != pdTRUE) {
         ESP_LOGW(TAG, "Command queue full, drop: %s", cmd.text);
     }
@@ -273,7 +314,14 @@ static void handle_stream_packet(const bt_link_packet_t *pkt)
         if (opus_stream_start(channels, rate) != ESP_OK) {
             ESP_LOGE(TAG, "Khong khoi dong duoc Opus decode (%d Hz, %d kenh)",
                      rate, channels);
-            bt_link_broadcast_status("opus: KHONG tao duoc decoder/ring (xem log WROOM)");
+            char fail_line[BT_LINK_TEXT_LEN];
+            snprintf(fail_line, sizeof(fail_line),
+                     "opus: KHONG tao duoc decoder/ring "
+                     "(heap %u, block %u)",
+                     (unsigned)esp_get_free_heap_size(),
+                     (unsigned)heap_caps_get_largest_free_block(
+                         MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL));
+            bt_link_broadcast_status(fail_line);
         } else {
             bt_a2dp_reset_feed_stats();
             bt_a2dp_resume();
@@ -349,6 +397,13 @@ static void bt_link_network_task(void *arg)
                        &send_timeout, sizeof(send_timeout)) != 0) {
             ESP_LOGW(TAG, "TCP send timeout setup failed: errno=%d", errno);
         }
+        /* recv() blocking toi da 20ms thay select(): lwIP select() co the
+         * panic tcpip thread (select_cb_list hong - da gap tren S3). */
+        struct timeval recv_timeout = {0, 20000};
+        if (setsockopt(socket_fd, SOL_SOCKET, SO_RCVTIMEO,
+                       &recv_timeout, sizeof(recv_timeout)) != 0) {
+            ESP_LOGW(TAG, "TCP recv timeout setup failed: errno=%d", errno);
+        }
         struct sockaddr_in server = {0};
         server.sin_family = AF_INET;
         server.sin_port = htons(BT_LINK_TCP_PORT);
@@ -384,76 +439,94 @@ static void bt_link_network_task(void *arg)
             xSemaphoreTake(s_tx_mutex, portMAX_DELAY);
             link_tx_t outgoing;
             if (!s_tx_paused && xQueueReceive(s_tx_queue, &outgoing, 0) == pdTRUE) {
-                const bool sent = send_packet(socket_fd, BT_LINK_MSG_STATUS,
-                                              outgoing.seq, outgoing.text);
-                xSemaphoreGive(s_tx_mutex);
-                if (!sent) {
-                    drop_cause = "status tx failed";
-                    connection_ok = false;
-                    break;
-                }
-            } else {
-                xSemaphoreGive(s_tx_mutex);
+                /* Status la du lieu phu: gui non-blocking, fail/EAGAIN chi
+                 * mat goi nay (status sau se bao lai), KHONG dong link. */
+                (void)send_packet_nb(socket_fd, BT_LINK_MSG_STATUS,
+                                     outgoing.seq, outgoing.text);
             }
+            xSemaphoreGive(s_tx_mutex);
 
-            fd_set read_set;
-            FD_ZERO(&read_set);
-            FD_SET(socket_fd, &read_set);
-            struct timeval timeout = {0, 20000};
-            int ready = select(socket_fd + 1, &read_set, NULL, NULL, &timeout);
-            if (ready < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                drop_cause = "select error";
+            /* 1 recv()/vong (blocking toi da 20ms nho SO_RCVTIMEO): data
+             * den lien tuc thi recv tra ngay -> vong lap tu drain het burst,
+             * tuong duong vong burst 8 goi cu nhung khong dung select(). */
+            int ret = recv(socket_fd, (uint8_t *)&incoming + received,
+                           sizeof(incoming) - received, 0);
+            if (ret == 0) {
+                drop_cause = "peer closed";
                 connection_ok = false;
-            } else if (ready > 0) {
-                if (FD_ISSET(socket_fd, &read_set)) {
-                    /* S3 gom 4 ban ghi (2072 byte) trong 1 lan send, nen doc
-                     * luon ca lo trong 1 lan select: it lan danh thuc task,
-                     * it tre hon va giai ma duoc nhieu frame hon moi lan. */
-                    for (int burst = 0; burst < 8; ++burst) {
-                        int ret = recv(socket_fd, (uint8_t *)&incoming + received,
-                                       sizeof(incoming) - received, MSG_DONTWAIT);
-                        if (ret < 0) {
-                            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                                break;      /* bo dem TCP can, quay lai select */
-                            }
-                            if (errno == EINTR) {
-                                continue;
-                            }
-                            drop_cause = "recv error";
-                            connection_ok = false;
-                            break;
+            } else if (ret < 0) {
+                if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                    drop_cause = "recv error";
+                    connection_ok = false;
+                }
+                /* EAGAIN/EWOULDBLOCK/EINTR = timeout 20ms hoac tin hieu:
+                 * roi xuong heartbeat/status nhu cu. */
+            } else {
+                received += (size_t)ret;
+                if (received == sizeof(incoming)) {
+                    uint8_t *raw = (uint8_t *)&incoming;
+                    if (raw[0] == BT_LINK_MAGIC && raw[1] == BT_LINK_VERSION) {
+                        if (incoming.type == BT_LINK_MSG_COMMAND) {
+                            handle_command(&incoming);
+                        } else if (incoming.type >= BT_LINK_MSG_PCM_STOP &&
+                                   incoming.type <= BT_LINK_MSG_OPUS_END) {
+                            handle_stream_packet(&incoming);
                         }
-                        if (ret == 0) {
-                            drop_cause = "peer closed";
-                            connection_ok = false;
-                            break;
-                        }
-                        received += (size_t)ret;
-                        if (received == sizeof(incoming)) {
-                            if (incoming.magic == BT_LINK_MAGIC &&
-                                incoming.version == BT_LINK_VERSION) {
-                                if (incoming.type == BT_LINK_MSG_COMMAND) {
-                                    handle_command(&incoming);
-                                } else if (incoming.type >= BT_LINK_MSG_PCM_STOP &&
-                                           incoming.type <= BT_LINK_MSG_OPUS_END) {
-                                    handle_stream_packet(&incoming);
-                                }
+                        received = 0;
+                    } else {
+                        /* Desync framing: peer tung partial-send record
+                         * (send() viet mot phan roi EAGAIN/timeout) ->
+                         * moi record sau lech pha, magic sai mai mai ->
+                         * OPUS_DATA bi vut het (goi dong bang, da gap).
+                         * Quet header that trong block: magic+version
+                         * dung dau, giu phan duoi lam dau record moi.
+                         * False positive ~1/65536 vi tri, tu resync lai
+                         * o block sau neu trung. */
+                        size_t k = 1;
+                        for (; k + 1 < sizeof(incoming); ++k) {
+                            if (raw[k] == BT_LINK_MAGIC &&
+                                raw[k + 1] == BT_LINK_VERSION) {
+                                break;
                             }
+                        }
+                        static int s_resync_count;
+                        if (k + 1 < sizeof(incoming)) {
+                            memmove(raw, raw + k, sizeof(incoming) - k);
+                            received = sizeof(incoming) - k;
+                            if (++s_resync_count <= 5 ||
+                                (s_resync_count % 100) == 0) {
+                                ESP_LOGW(TAG,
+                                         "TCP resync: lech %u byte, giu %u byte dau record moi (lan %d)",
+                                         (unsigned)k, (unsigned)received,
+                                         s_resync_count);
+                            }
+                        } else {
                             received = 0;
                         }
                     }
                 }
             }
 
+            /* UDP OPUS_DATA: datagram nguyen tu (khong framing/window/
+             * retransmit) -> audio real-time khong bi TCP stall tren radio
+             * chung WiFi+BT. Poll non-blocking moi vong lap (loop chay
+             * nhanh, ~sub-ms khi idle). Chi decode khi OPUS_START (TCP)
+             * da mo decoder - opus_stream_write tu loai khi chua active. */
+            if (s_udp_fd >= 0) {
+                uint8_t ubuf[BT_LINK_PCM_CHUNK_LEN + 8];
+                const int ulen = recvfrom(s_udp_fd, ubuf, sizeof(ubuf),
+                                          MSG_DONTWAIT, NULL, NULL);
+                if (ulen > 0) {
+                    opus_stream_write(ubuf, (size_t)ulen);
+                }
+            }
+
             const int64_t now = esp_timer_get_time();
             if (now - last_heartbeat_us >= 5 * 1000 * 1000) {
-                if (!send_packet(socket_fd, BT_LINK_MSG_STATUS, 0, "link:connected")) {
-                    drop_cause = "heartbeat tx failed";
-                    connection_ok = false;
-                }
+                /* Heartbeat cung la status phu: drop khi nghen, khong kill
+                 * link. Link that su chet se lo qua recv()==0/err ngay. */
+                (void)send_packet_nb(socket_fd, BT_LINK_MSG_STATUS, 0,
+                                     "link:connected");
                 last_heartbeat_us = now;
             }
 
@@ -480,6 +553,14 @@ static void bt_link_network_task(void *arg)
         }
 
         s_connected = false;
+        /* Xoa status ton trong queue: broadcast A2DP moi nhat sau khi TCP
+         * noi lai phai la tin cuoi S3 nhan, khong bi status cu (vd 'a2dp:
+         * da ket noi' truoc khi rot) ghi de trang thai that. */
+        {
+            link_tx_t stale;
+            while (xQueueReceive(s_tx_queue, &stale, 0) == pdTRUE) {
+            }
+        }
         if (opus_stream_is_active()) {
             opus_stream_stop();
             bt_a2dp_suspend();
@@ -545,9 +626,11 @@ esp_err_t bt_link_init(void)
         ESP_LOGE(TAG, "esp_wifi_init: %s", esp_err_to_name(err));
         return err;
     }
-    /* Uu tien Bluetooth khi share antenna 2.4GHz: WiFi link toi S3 la phu,
-     * A2DP audio la chinh -> tranh SBC packet loi gay tieng "re". */
-    esp_coex_preference_set(ESP_COEX_PREFER_BT);
+    /* Share antenna 2.4GHz giua WiFi (TCP toi S3) va BT A2DP. PREFER_BT
+     * tung duoc chon de bao ve SBC, nhung thuc te no lam WiFi ACK ì ach
+     * hang giay trong luc stream -> TCP window day -> S3 send stall ->
+     * audio dut. BALANCE cho 2 huong du airtime: A2DP van on, TCP qua duoc. */
+    esp_coex_preference_set(ESP_COEX_PREFER_BALANCE);
     err = esp_wifi_set_storage(WIFI_STORAGE_RAM);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "esp_wifi_set_storage: %s", esp_err_to_name(err));
@@ -584,11 +667,17 @@ esp_err_t bt_link_init(void)
     snprintf((char *)sta_config.sta.password, sizeof(sta_config.sta.password),
              "%s", BT_LINK_AP_PASSWORD);
     sta_config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    /* Khong advertise PMF: SoftAP S3 cung da tat PMF; neu STA van capable
+     * thi PMF co the negotiate -> AP gui SA Query -> miss response (do BT
+     * A2DP + decode tranh CPU/RF) -> disassoc reason 209 -> TCP rot. */
+    sta_config.sta.pmf_cfg.capable = false;
+    sta_config.sta.pmf_cfg.required = false;
     err = esp_wifi_set_config(WIFI_IF_STA, &sta_config);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "esp_wifi_set_config(STA): %s", esp_err_to_name(err));
         return err;
     }
+    esp_wifi_disable_pmf_config(WIFI_IF_STA);   /* best-effort, bo qua loi */
     err = esp_wifi_start();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "esp_wifi_start: %s", esp_err_to_name(err));
@@ -611,18 +700,42 @@ esp_err_t bt_link_init(void)
         ESP_LOGE(TAG, "Failed to create TCP link tasks");
         return ESP_ERR_NO_MEM;
     }
-    /* bt_tcp chay ca opus_decode (silk+celt+PLC ~12-14 KB stack) + resample
-     * + ring send trong handle_stream_packet: 10 KB van overflow. */
-    if (xTaskCreate(bt_link_network_task, "bt_tcp", 12288, NULL, 4,
-                    &s_network_task) != pdPASS) {
+    /* bt_tcp chi con recv->enqueue Opus (decode da tach sang task opus_dec
+     * rieng): 6 KB du, giai phong ~6 KB stack ma ban cu 12 KB (cho
+     * opus_decode inline) dang giu.
+     * Pin core APP (1) + prio 13 (> opus_dec 12): opus_stream_write phai
+     * lay s_opus_mux do opus_dec giu trong luc decode+resample (~5-35 ms);
+     * prio thap hon -> bt_tcp bi bo doi, TCP recv <50 goi/s -> window day
+     * -> S3 send stall hang giay. Prio cao hon + priority inheritance giup
+     * mutex luon nhanh tra; khong anh huong WiFi/BT (core PRO). */
+    if (xTaskCreatePinnedToCore(bt_link_network_task, "bt_tcp", 6144, NULL, 13,
+                                &s_network_task, 1) != pdPASS) {
         ESP_LOGE(TAG, "Failed to create TCP network task");
         vTaskDelete(s_link_task);
         s_link_task = NULL;
         return ESP_ERR_NO_MEM;
     }
+    /* UDP listener cho OPUS_DATA tu S3: tao 1 lan, song suot vong doi
+     * firmware. Bind port co dinh - S3 biet dia chi nay tu TCP peer +
+     * hang so port. Loi bind -> chi mat duong UDP, TCP van chay. */
+    s_udp_fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s_udp_fd >= 0) {
+        struct sockaddr_in udp_addr = {0};
+        udp_addr.sin_family = AF_INET;
+        udp_addr.sin_port = htons(BT_LINK_UDP_PORT);
+        udp_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        if (bind(s_udp_fd, (struct sockaddr *)&udp_addr,
+                 sizeof(udp_addr)) != 0) {
+            ESP_LOGW(TAG, "UDP bind :%u failed: errno=%d",
+                     (unsigned)BT_LINK_UDP_PORT, errno);
+            close(s_udp_fd);
+            s_udp_fd = -1;
+        }
+    }
     s_ready = true;
-    ESP_LOGI(TAG, "Joining S3 SoftAP '%s'; TCP port %u", BT_LINK_AP_SSID,
-             (unsigned)BT_LINK_TCP_PORT);
+    ESP_LOGI(TAG, "Joining S3 SoftAP '%s'; TCP port %u, UDP port %u",
+             BT_LINK_AP_SSID, (unsigned)BT_LINK_TCP_PORT,
+             (unsigned)BT_LINK_UDP_PORT);
     return ESP_OK;
 }
 
@@ -680,5 +793,12 @@ void bt_link_resume_tx(void)
     xSemaphoreTake(s_tx_mutex, portMAX_DELAY);
     s_tx_paused = false;
     xSemaphoreGive(s_tx_mutex);
+}
+
+bool bt_link_take_connect_cancel(void)
+{
+    bool v = s_connect_cancel;
+    s_connect_cancel = false;
+    return v;
 }
 

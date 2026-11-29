@@ -15,6 +15,10 @@
 #define BT_LINK_VERSION       2
 #define BT_LINK_TEXT_LEN      192
 #define BT_LINK_PCM_CHUNK_LEN 512
+/* OPUS_DATA di UDP (real-time, khong can TCP reliability): S3 sendto
+ * toi IP WROOM (lay tu TCP peer) port co dinh nay. Command/status/
+ * OPUS_START/END van di TCP. */
+#define BT_LINK_UDP_PORT      3334
 
 typedef enum {
     BT_LINK_MSG_COMMAND = 1,
@@ -55,3 +59,6 @@ esp_err_t bt_link_send_status(const uint8_t dest[6], uint8_t seq, const char *te
 esp_err_t bt_link_broadcast_status(const char *text);
 void bt_link_pause_tx(void);
 void bt_link_resume_tx(void);
+/* Lenh huy connect (disconnect/off/stop) vua duoc enqueue tu S3?
+ * Doc-va-xoa (edge triggered): cmd_connect_device poll de abort giua chung. */
+bool bt_link_take_connect_cancel(void);

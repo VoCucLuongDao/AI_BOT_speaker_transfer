@@ -47,10 +47,17 @@ CONFIG_ESP32_WIFI_DYNAMIC_RX_BUFFER_NUM=16
 # WiFi stack bi bo doi -> SA query timeout -> mat ket noi). Flow control
 # grant da gioi han in-flight ~ ring capacity nen TCP window khong can lon;
 # RX direction chu yeu la TCP recv da duoc flow control.
+# WND 3072 (~110 ms stream Opus) qua chat: moi jitter RF nho la day ->
+# S3 send stall hang giay. 5120 hap thu ~190 ms, van nhe hon default 5744.
 CONFIG_LWIP_TCP_TMR_INTERVAL=50
-CONFIG_LWIP_TCP_WND_DEFAULT=3072
-CONFIG_TCP_WND_DEFAULT=3072
-CONFIG_LWIP_TCP_SND_BUF_DEFAULT=1536
-CONFIG_TCP_SND_BUF_DEFAULT=1536
+CONFIG_LWIP_TCP_WND_DEFAULT=5120
+CONFIG_TCP_WND_DEFAULT=5120
+# SND_BUF 1536 (~2 goi status) qua chat: send non-blocking bi EAGAIN ->
+# status bi drop hang loat khi S3 doc cham. 4096 du cho burst status.
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=4096
+CONFIG_TCP_SND_BUF_DEFAULT=4096
+# Out-of-order queue 4 pbuf qua nho: ACK den loan thu tu do jitter RF
+# -> goi bi drop -> TCP retransmit -> stall. 8 pbuf van re.
+CONFIG_LWIP_TCP_OOSEQ_MAX_PBUFS=8
 CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=4
 CONFIG_ESP32_WIFI_STATIC_RX_BUFFER_NUM=4

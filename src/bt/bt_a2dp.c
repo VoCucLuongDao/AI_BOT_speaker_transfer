@@ -15,6 +15,7 @@
 #include "esp_gap_bt_api.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "esp_a2dp_api.h"
 #include "esp_avrc_api.h"
 #include "nvs.h"
@@ -62,6 +63,15 @@ static volatile int s_link_rssi = 127;  /* RSSI link A2DP (dBm); 127 = chua biet
 static volatile bool s_start_pending;
 static volatile bool s_suspended;      /* pause: khong tu bat lai stream */
 static TimerHandle_t s_retry_timer;
+static TimerHandle_t s_reconnect_timer;
+static volatile bool s_manual_disconnect;   /* user/S3 chu dong 'disconnect' */
+static volatile bool s_auto_reconnect;      /* A2DP mat bat thuong -> tu noi lai */
+static volatile bool s_ever_connected;      /* tung ket noi A2DP thanh cong */
+static volatile int64_t s_reconnect_deadline_us;
+/* Mat ket noi A2DP bat thuong (loa tat nguon/xa): tu thu noi lai toi
+ * peer cu lien tuc, toi da 300s ke tu lan mat dau tien. Het gio thi dung,
+ * cho lenh 'connect' tu S3/user. */
+#define A2DP_RECONNECT_WINDOW_US  (300LL * 1000 * 1000)
 static volatile bool s_avrcp_connected;
 static uint8_t s_avrcp_tl;             /* transaction label 0-15, xoay vong */
 static uint8_t s_volume_pct = VOLUME_DEFAULT_PCT;
@@ -394,6 +404,8 @@ static void a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
             break;
         case ESP_A2D_CONNECTION_STATE_CONNECTED:
             s_state = BT_A2DP_STATE_CONNECTED;
+            s_auto_reconnect = false;   /* noi lai thanh cong -> dung retry */
+            s_ever_connected = true;
             ESP_LOGI(TAG, "Da ket noi A2DP (MTU %u)%s",
                      (unsigned)param->conn_stat.audio_mtu,
                      s_suspended ? " - dang pause" : ", cho chon bai...");
@@ -421,9 +433,19 @@ static void a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
             } else if (s_state == BT_A2DP_STATE_CONNECTED || s_state == BT_A2DP_STATE_STREAMING) {
                 s_state = BT_A2DP_STATE_IDLE;
                 s_link_rssi = 127;
+                const bool abnormal =
+                    param->conn_stat.disc_rsn == ESP_A2D_DISC_RSN_ABNORMAL;
                 ESP_LOGW(TAG, "Da ngat ket noi A2DP (%s)",
-                         param->conn_stat.disc_rsn == ESP_A2D_DISC_RSN_ABNORMAL
-                             ? "mat tin hieu" : "binh thuong");
+                         abnormal ? "mat tin hieu" : "binh thuong");
+                /* Chi tu noi lai khi mat bat thuong (khong phai user go
+                 * 'disconnect'): peer BDA con trong s_peer_bda. */
+                if (abnormal && !s_manual_disconnect) {
+                    s_auto_reconnect = true;
+                    s_reconnect_deadline_us =
+                        esp_timer_get_time() + A2DP_RECONNECT_WINDOW_US;
+                    ESP_LOGW(TAG, "A2DP mat bat thuong -> tu noi lai trong 300s");
+                    bt_link_broadcast_status("a2dp: mat ket noi, dang thu noi lai");
+                }
             }
             break;
         }
@@ -525,6 +547,46 @@ static void retry_timer_cb(TimerHandle_t t)
     }
 }
 
+/* Kiem tra 100ms: neu A2DP vua mat bat thuong va state da ve IDLE/FAILED
+ * thi thu noi lai ngay toi peer cu. Moi lan connect la async (page timeout
+ * ~10s) nen state CONNECTING tu dong throttle; 300s window gioi han tong
+ * thoi gian retry, sau do cho S3/user. */
+static void reconnect_timer_cb(TimerHandle_t t)
+{
+    (void)t;
+    if (!s_auto_reconnect || s_manual_disconnect) {
+        return;
+    }
+    if (esp_timer_get_time() >= s_reconnect_deadline_us) {
+        s_auto_reconnect = false;
+        ESP_LOGW(TAG, "Het 300s tu noi lai A2DP; ngat ket noi thiet bi");
+        /* Don sach: huy ca attempt CONNECTING dang do (page timeout ~10s
+         * van treo), roi ep state ve IDLE. */
+        if (s_state == BT_A2DP_STATE_CONNECTING) {
+            esp_a2d_source_disconnect(s_peer_bda);
+        }
+        bt_a2dp_disconnect();
+        bt_link_broadcast_status("a2dp: da ngat ket noi");
+        return;
+    }
+    if (s_state != BT_A2DP_STATE_IDLE && s_state != BT_A2DP_STATE_FAILED) {
+        return;
+    }
+    ESP_LOGI(TAG, "Tu noi lai A2DP toi peer cu...");
+    s_state = BT_A2DP_STATE_CONNECTING;
+    /* Giu suspended: chi audio that (OPUS_START tu S3) moi bat stream,
+     * khong de A2DP tu phat tieng khi chua co decoder. */
+    s_suspended = true;
+    s_start_pending = false;
+    if (esp_a2d_source_connect(s_peer_bda) != ESP_OK) {
+        s_state = BT_A2DP_STATE_FAILED;
+    } else if (s_manual_disconnect) {
+        /* User/S3 vua 'disconnect' giua luc timer check flag va goi connect:
+         * huy ngay de khong co "connect ma" sau khi da bao ngat. */
+        esp_a2d_source_disconnect(s_peer_bda);
+    }
+}
+
 esp_err_t bt_a2dp_init(void)
 {
     esp_err_t ret;
@@ -598,6 +660,11 @@ esp_err_t bt_a2dp_init(void)
     s_retry_timer = xTimerCreate("a2dp_retry", pdMS_TO_TICKS(3000), pdTRUE, NULL, retry_timer_cb);
     if (s_retry_timer != NULL) {
         xTimerStart(s_retry_timer, 0);
+    }
+    s_reconnect_timer = xTimerCreate("a2dp_reconn", pdMS_TO_TICKS(100), pdTRUE,
+                                     NULL, reconnect_timer_cb);
+    if (s_reconnect_timer != NULL) {
+        xTimerStart(s_reconnect_timer, 0);
     }
 
     ESP_LOGI(TAG, "Bluetooth san sang, ten thiet bi: %s", LOCAL_DEVICE_NAME);
@@ -749,6 +816,8 @@ esp_err_t bt_a2dp_connect(int index)
         return ESP_ERR_INVALID_STATE;
     }
 
+    s_manual_disconnect = false;
+    s_auto_reconnect = false;
     memcpy(s_peer_bda, s_devs[index].bda, ESP_BD_ADDR_LEN);
     s_state = BT_A2DP_STATE_CONNECTING;
     /* Keep A2DP idle until a song decoder is ready; starting an empty source
@@ -768,14 +837,22 @@ esp_err_t bt_a2dp_connect(int index)
 
 void bt_a2dp_disconnect(void)
 {
-    if (s_state == BT_A2DP_STATE_CONNECTED || s_state == BT_A2DP_STATE_STREAMING) {
+    /* Danh dau chu dong ngat: DISCONNECTED event di kem tuyet doi khong
+     * duoc bat auto-reconnect. */
+    s_manual_disconnect = true;
+    s_auto_reconnect = false;
+    if (s_state == BT_A2DP_STATE_CONNECTING) {
+        /* Huy ca attempt dang do (page timeout ~10s): khong goi disconnect
+         * thi connect co the van thanh cong SAU khi user da bao ngat.
+         * Ve IDLE truoc de event DISCONNECTED khong bi doc thanh FAILED. */
+        s_state = BT_A2DP_STATE_IDLE;
         esp_a2d_source_disconnect(s_peer_bda);
+    } else if (s_state == BT_A2DP_STATE_CONNECTED || s_state == BT_A2DP_STATE_STREAMING) {
+        esp_a2d_source_disconnect(s_peer_bda);
+        s_state = BT_A2DP_STATE_IDLE;
     }
     s_start_pending = false;
     s_suspended = false;
-    if (s_state != BT_A2DP_STATE_CONNECTING) {
-        s_state = BT_A2DP_STATE_IDLE;
-    }
 }
 
 void bt_a2dp_suspend(void)
@@ -853,8 +930,15 @@ bt_a2dp_state_t bt_a2dp_state(void)
 
 const char *bt_a2dp_state_str(void)
 {
+    /* Dang trong cua so auto-reconnect (mat bat thuong, dang thu lai
+     * peer cu): hien 1 trang thai ro rang thay vi nhay giua
+     * CONNECTING/FAILED. */
+    if (s_auto_reconnect) {
+        return "mat ket noi, dang thu noi lai";
+    }
     switch (s_state) {
-    case BT_A2DP_STATE_IDLE:       return "chua ket noi";
+    case BT_A2DP_STATE_IDLE:       return s_ever_connected ? "da ngat ket noi"
+                                                        : "chua ket noi";
     case BT_A2DP_STATE_CONNECTING: return "dang ket noi";
     case BT_A2DP_STATE_CONNECTED:  return "da ket noi, chua stream";
     case BT_A2DP_STATE_STREAMING:  return "dang phat nhac";

@@ -11,6 +11,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/stream_buffer.h"
+#include "freertos/task.h"
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -22,7 +23,7 @@
 #define OUT_HZ              44100
 #define OUT_CH              2
 #define OUT_SAMPLES         1280            /* du cho slice resample lon nhat */
-#define PCM_RING_TRY_BYTES   (16 * 1024)   /* ~93 ms PCM stereo 44.1k; ~4.5 frame Opus 20ms (~3.5KB/frame). MP3 local da bo -> heap ranh, buffer jitter tot hon. */
+#define PCM_RING_TRY_BYTES   (32 * 1024)   /* ~186 ms PCM stereo 44.1k; hap thu jitter A2DP/SBC bursty. Fallback 16K->8K->4K neu heap khong du. */
 #define PCM_RING_MIN_BYTES   (4 * 1024)    /* fallback sau khi giam budget */
 
 static StreamBufferHandle_t s_pcm_ring; /* PCM 44.1k stereo sau decode Opus tu S3 */
@@ -54,7 +55,7 @@ static volatile uint32_t s_opus_clipped;  /* sample cham +-32767: dau hieu clip 
  * 64 goi ~ 1.28 s buffer, 32 goi chi ~0.64 s (khong du cho A2DP
  * media-control ~1-2 s sau connect -> drop goi -> tieng nhieu).
  * ~24.7 KB, cap phat luc boot tren heap nguyen ven. */
-#define OPUS_PENDING_TRY    40      /* ~0.8 s @ 20 ms/goi, ~15.4 KB. 64 goi (24.7KB) lam heap trong stream con 2-6KB -> BT malloc 4112 fail lien tuc. */
+#define OPUS_PENDING_TRY    32      /* ~0.64 s @ 20 ms/goi, ~12.4 KB (bot tu 40 de bu stack opus_dec 10 KB + giam bt_tcp 6 KB -> heap can bang) */
 #define OPUS_PENDING_MIN    24      /* ~0.5 s */
 
 typedef struct {
@@ -67,11 +68,43 @@ static uint8_t s_opus_pend_max;             /* suc chua thuc te cua s_opus_pendi
 static volatile uint8_t s_opus_pend_head;
 static volatile uint8_t s_opus_pend_tail;
 static volatile uint8_t s_opus_pend_count;
-/* Bao ve hang doi + decoder/ring dung chung: opus_stream_write (task TCP)
- * va audio_stream_read (A2DP data cb) deu co the drain. */
+/* Bao ve hang doi + decoder/ring dung chung: opus_stream_write (task TCP),
+ * opus_decode_task va audio_stream_read (A2DP data cb) deu co the drain. */
 static SemaphoreHandle_t s_opus_mux;
+static TaskHandle_t s_opus_task;
 
 static void opus_drain_pending_locked(int max_packets);
+
+/* Task decode rieng: bt_tcp chi recv->enqueue (vai us) roi thoat, khong con
+ * decode+resample inline -> TCP recv khong bi stall -> S3 khong bi backpressure
+ * -> goi Opus ve deu 50/s thay vi burst. Decode tap trung o day, uu tien thap
+ * hon WiFi/BT (prio 12, core APP) nen khong anh huong beacon/A2DP. */
+static void opus_decode_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        /* Thuc day boi opus_stream_write (notify) hoac timeout 10 ms de
+         * drain not phan con lai sau OPUS_END / khi ring vua duoc doc. */
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
+        /* Decode tung goi mot, nha mutex giua cac goi: bt_tcp enqueue chi
+         * cho toi da ~1 goi decode (~3-5 ms) thay vi ca batch -> TCP recv
+         * khong bi stall. Toi da 8 goi/lan thuc (du >> toc do 50 goi/s). */
+        for (int i = 0; i < 8; i++) {
+            if (!s_pcm_mode || s_opus_dec == NULL || s_opus_pending == NULL ||
+                s_opus_pend_count == 0) {
+                break;
+            }
+            if (s_opus_mux != NULL &&
+                xSemaphoreTake(s_opus_mux, portMAX_DELAY) == pdTRUE) {
+                if (s_pcm_mode && s_opus_dec != NULL && s_opus_pend_count > 0) {
+                    opus_drain_pending_locked(1);
+                }
+                xSemaphoreGive(s_opus_mux);
+            }
+            taskYIELD();
+        }
+    }
+}
 
 /* Bo dem dung chung, cap static de khong phu thuoc malloc luc dang phat. */
 static int16_t s_out[OUT_SAMPLES * OUT_CH];
@@ -167,7 +200,7 @@ esp_err_t audio_stream_init(void)
      * media (SBC) khong con cho contiguous -> malloc failed -> A2DP stall.
      * Giu co dinh suot vong doi firmware (chi ~12 KB). */
     if (s_opus_pending == NULL) {
-        for (int want = OPUS_PENDING_TRY; want >= OPUS_PENDING_MIN; want -= 16) {
+        for (int want = OPUS_PENDING_TRY; want >= OPUS_PENDING_MIN; want -= 8) {
             s_opus_pending = heap_caps_malloc(
                 (size_t)want * sizeof(opus_pending_t), MALLOC_CAP_8BIT);
             if (s_opus_pending != NULL) {
@@ -183,6 +216,15 @@ esp_err_t audio_stream_init(void)
         }
     }
     s_opus_pend_head = s_opus_pend_tail = s_opus_pend_count = 0;
+    /* Task decode rieng (stack 10 KB cho opus_decode ~9.5 KB), pin vao APP
+     * core de khong tranh CPU voi WiFi/BT tren PRO core. */
+    if (s_opus_task == NULL) {
+        if (xTaskCreatePinnedToCore(opus_decode_task, "opus_dec", 10240, NULL,
+                                    12, &s_opus_task, 1) != pdPASS) {
+            ESP_LOGE(TAG, "Khong tao duoc opus_dec task");
+            return ESP_ERR_NO_MEM;
+        }
+    }
     return ESP_OK;
 }
 
@@ -308,14 +350,19 @@ esp_err_t opus_stream_start(int channels, int sample_rate)
 
     /* Decoder la phan bat buoc, ring co the co nho: tao decoder TRUOC ring de
      * decoder co uu tien claim heap. */
-    ESP_LOGI(TAG, "opus_decoder_get_size(%d ch) = %u byte, heap %u",
-             channels, (unsigned)opus_decoder_get_size(channels),
-             (unsigned)esp_get_free_heap_size());
     int err = OPUS_OK;
+    ESP_LOGI(TAG, "opus_decoder_get_size(%d ch) = %u byte, heap %u, block %u",
+             channels, (unsigned)opus_decoder_get_size(channels),
+             (unsigned)esp_get_free_heap_size(),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT |
+                                                         MALLOC_CAP_INTERNAL));
     OpusDecoder *dec = opus_decoder_create(rate, channels, &err);
     if (dec == NULL || err != OPUS_OK) {
-        ESP_LOGE(TAG, "opus_decoder_create(%d Hz, %d ch) failed: %d",
-                 rate, channels, err);
+        ESP_LOGE(TAG, "opus_decoder_create(%d Hz, %d ch) failed: %d (heap %u, block %u)",
+                 rate, channels, err,
+                 (unsigned)esp_get_free_heap_size(),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT |
+                                                             MALLOC_CAP_INTERNAL));
         return ESP_FAIL;
     }
     const int frame_samples = rate * OPUS_DECODE_MS / 1000;  /* sample/kenh */
@@ -524,10 +571,15 @@ bool opus_stream_write(const void *data, size_t length)
             s_opus_pend_tail = (uint8_t)((s_opus_pend_tail + 1) % s_opus_pend_max);
             ++s_opus_pend_count;
         }
-        /* Drain PHAI chay moi write, ke ca khi vua drop goi moi: neu chi
-         * drain khi enqueue thanh cong thi pending day 1 lan la khong bao
-         * gio giam -> ring can -> im lang vinh vien (da gap). */
-        opus_drain_pending_locked(s_opus_pend_max);
+        /* Decode chay o opus_decode_task rieng: bt_tcp chi enqueue roi thoat
+         * ngay -> TCP recv khong bi stall boi decode+resample. Task se drain
+         * theo nhip rieng; queue day thi goi moi bi drop o nhanh enqueue. */
+        if (s_opus_task != NULL) {
+            xTaskNotifyGive(s_opus_task);
+        } else {
+            /* Task chua tao duoc: drain truc tiep nhu cu. */
+            opus_drain_pending_locked(s_opus_pend_max);
+        }
     } else if (ok) {
         /* Khong du RAM cho hang doi: decode ngay. */
         ok = opus_decode_packet((const uint8_t *)data, length) != 1;
@@ -550,6 +602,9 @@ void opus_stream_end(void)
         xSemaphoreTake(s_opus_mux, portMAX_DELAY) == pdTRUE) {
         opus_drain_pending_locked(s_opus_pend_max);
         xSemaphoreGive(s_opus_mux);
+    }
+    if (s_opus_task != NULL) {
+        xTaskNotifyGive(s_opus_task);   /* drain not phan con lai */
     }
     ESP_LOGI(TAG, "S3 bao het Opus stream");
 }
@@ -575,6 +630,9 @@ void opus_stream_stop(void)
         xSemaphoreGive(s_opus_mux);
     } else {
         s_pcm_mode = false;
+    }
+    if (s_opus_task != NULL) {
+        xTaskNotifyGive(s_opus_task);   /* cho no thay s_pcm_mode=false */
     }
     if (s_pcm_ring != NULL) {
         xStreamBufferReset(s_pcm_ring);
