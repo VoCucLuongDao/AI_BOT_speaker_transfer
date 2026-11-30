@@ -26,22 +26,32 @@ CONFIG_BT_ACL_CONNECTIONS=1
 CONFIG_BT_BLE_ENABLED=n
 
 # Tiet kiem heap cho A2DP media buffers (malloc 4112B that bai khi stream).
-# Code khong dung cover art, GATT/Opcodes proxy hay SMP (BLE da tat).
+# Code khong dung cover art, nhung PHAI de y: IDF 5.5.0 loi khi tat
+# BT_AVRCP_CT_COVER_ART_ENABLED -> struct btc_rc_cb_t mat field
+# rc_cover_art_connected (guard BTC_AV_CA_INCLUDED) trong khi
+# btc_avrc_get_profile_status() van doc field do -> build FAIL:
+#   btc_avrc.c:1727: error: 'btc_rc_cb_t' has no member named
+#   'rc_cover_art_connected'
+# Sua o framework la khong duoc (se mat khi update IDF), nen giu y. GOEPC
+# cung vi vay ma bat (BT_AVRCP_CT_COVER_ART_ENABLED "select BT_GOEPC_ENABLED"),
+# va BT_SMP_ENABLE la symbol an -> ca hai khong tat duoc bang sdkconfig.
 CONFIG_BT_AVRCP_CT_COVER_ART_ENABLED=y
-CONFIG_BT_GOEPC_ENABLED=n
-CONFIG_BT_SMP_ENABLE=n
 CONFIG_BTDM_CTRL_BR_EDR_MAX_ACL_CONN=1
 CONFIG_BT_ACL_CONNECTIONS=1
 
-# Giam dynamic TX buffer WiFi 32 -> 16: moi buffer ~1.6 KB, tiet kiem ~25 KB
-# heap. TX chi gui status nho nen 16 la du.
-CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16
-CONFIG_ESP32_WIFI_DYNAMIC_TX_BUFFER_NUM=16
+# Dynamic TX buffer WiFi: moi buffer ~1.6 KB nam trong internal heap. 32 -> 16
+# -> 8 -> 6. TX chi gui status/heartbeat nho (1 dong/5 s); TCP SND_BUF 4096
+# (~3 segment) da gioi han so packet chua ACK nen 6 buffer la du. Moi KB tiet
+# kiem duoc la mot KB cho A2DP: Bluedroid cap 4112 B cho MOI frame SBC trong
+# TxAaQ (toi da 27 = 111 KB), nen heap noi bo ~30 KB rat de thieu.
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=6
+CONFIG_ESP32_WIFI_DYNAMIC_TX_BUFFER_NUM=6
 
 # Opus stream tu S3 chi ~12-24 KB/s (da nen), khong can nhieu RX buffer.
-# Giam RX de giai phong heap cho opus_decoder_create (~40-60 KB).
-CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=16
-CONFIG_ESP32_WIFI_DYNAMIC_RX_BUFFER_NUM=16
+# Giam RX de giai phong heap cho opus_decoder_create (~18 KB). TCP WND 5120
+# (~4 segment 1440 B) + UDP Opus van du voi 6 buffer dong.
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=6
+CONFIG_ESP32_WIFI_DYNAMIC_RX_BUFFER_NUM=6
 
 # Giai phong them heap cho BT A2DP media buffers (malloc 4112B fail ->
 # WiFi stack bi bo doi -> SA query timeout -> mat ket noi). Flow control
@@ -59,5 +69,7 @@ CONFIG_TCP_SND_BUF_DEFAULT=4096
 # Out-of-order queue 4 pbuf qua nho: ACK den loan thu tu do jitter RF
 # -> goi bi drop -> TCP retransmit -> stall. 8 pbuf van re.
 CONFIG_LWIP_TCP_OOSEQ_MAX_PBUFS=8
-CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=4
-CONFIG_ESP32_WIFI_STATIC_RX_BUFFER_NUM=4
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=2
+CONFIG_ESP32_WIFI_STATIC_RX_BUFFER_NUM=2
+CONFIG_ESP_WIFI_RX_BA_WIN=4
+CONFIG_ESP32_WIFI_RX_BA_WIN=4

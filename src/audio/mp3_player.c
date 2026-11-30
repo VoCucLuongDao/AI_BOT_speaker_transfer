@@ -1,15 +1,10 @@
-#include "config.h"
-
-#if DEBUG_MODE
-
 /*
  * Giai ma MP3 tu SPIFFS -> PCM 44100 Hz / 16-bit / stereo trong ring buffer.
  * A2DP source data callback se doc tu day.
  *
  * Bo giai ma: Helix (component esp-libhelix-mp3).
  *
- * Task giai ma duoc tao 1 lan luc khoi dong va giu nguyen (khong tao huy moi
- * lan phat) de tranh loi cap phat stack khi heap da bi phan manh boi A2DP.
+ * Task giai ma va cac buffer chi duoc cap phat trong thoi gian phat local.
  */
 #include <stdbool.h>
 #include <stdint.h>
@@ -35,13 +30,12 @@
 #define MAX_FRAME_BYTES     2048            /* > frame MP3 lon nhat (1441 byte) */
 #define IN_CAP              (READ_CHUNK + MAX_FRAME_BYTES)
 #define MAX_SRC_SAMPLES     1152            /* 1 frame MP3: toi da 1152 sample/kenh */
-#define OUT_SAMPLES         1280            /* du cho 1152 sample @ 48 kHz -> 44.1 kHz */
-#define PLAYER_TASK_STACK   (8 * 1024)
+#define RESAMPLE_CHUNK      256
+#define PLAYER_TASK_STACK   (4 * 1024)
 
 typedef struct {
     uint32_t frames;
     uint32_t errors;
-    uint32_t pcm_samples;       /* so sample stereo sau resample */
     int sample_rate;
     int channels;
     int bitrate_kbps;
@@ -52,17 +46,14 @@ static TaskHandle_t s_task;
 static SemaphoreHandle_t s_done;        /* task bao da giai ma xong */
 static volatile bool s_running;
 static volatile bool s_paused;          /* tam dung, giu nguyen vi tri file */
+static volatile bool s_loop;
+static volatile bool s_failed;
+static volatile bool s_task_finished = true;
 static char s_path[300];
-
-
-/* Bo dem dung chung, cap static de khong phu thuoc malloc luc dang phat.
- * s_in KHONG de static: .bss chiem DRAM moi luc ke ca khi khong phat ->
- * cap heap chi khi thuc su phat MP3 (player_task/selftest_task). s_out
- * giu static vi resample can buffer lien tuc. */
-static int16_t s_out[OUT_SAMPLES * OUT_CH];
 
 /* Bo resample tuyen tinh, giu trang thai giua cac frame de khong bi dut */
 static int16_t s_last[OUT_CH];
+static int16_t s_out_chunk[RESAMPLE_CHUNK * OUT_CH];
 /* float thay double: ESP32 khong co double-precision FPU -> double bi
  * software-emulate, resample 44.1kHz stereo qua double qua cham. */
 static float s_t;
@@ -80,13 +71,22 @@ static inline int16_t sample_at(const int16_t *pcm, int idx, int ch, int channel
     return pcm[idx * channels + ch];
 }
 
-/* Chuyen 1 frame da giai ma sang 44100 Hz stereo, ghi vao out (toi da out_cap sample).
- * Tra ve so sample stereo da tao. */
-static size_t resample_frame(const int16_t *pcm, int samples, int channels, int hz,
-                             int16_t *out, size_t out_cap)
+static void send_pcm_chunk(const int16_t *pcm, size_t frames)
+{
+    size_t bytes = frames * OUT_CH * sizeof(int16_t);
+    size_t sent = 0;
+    while (sent < bytes && s_running && !s_paused) {
+        sent += xStreamBufferSend(s_ring, (const uint8_t *)pcm + sent,
+                                  bytes - sent, pdMS_TO_TICKS(100));
+    }
+}
+
+/* Resample into a small reusable chunk rather than allocating a 5 KB
+ * per-frame buffer from the same heap used by Bluedroid's SBC TX buffers. */
+static void resample_frame_to_ring(const int16_t *pcm, int samples, int channels, int hz)
 {
     if (samples <= 0 || hz <= 0) {
-        return 0;
+        return;
     }
 
     float step = (float)hz / (float)OUT_HZ;  /* so sample nguon cho 1 sample ra */
@@ -97,18 +97,17 @@ static size_t resample_frame(const int16_t *pcm, int samples, int channels, int 
         int idx = (int)s_t;
         float frac = s_t - idx;
 
-        /* produced dem stereo frame; out_cap = so frame toi da (1280).
-         * Frame MP3 1152 sample @48k can ~1058 frame @44.1k. */
-        if (produced >= out_cap) {
-            break;
-        }
         for (int c = 0; c < OUT_CH; c++) {
             int16_t a = (idx == 0) ? s_last[c] : sample_at(pcm, idx - 1, c, channels);
             int16_t b = sample_at(pcm, idx, c, channels);
-            out[produced * OUT_CH + c] = (int16_t)(a + (b - a) * frac);
+            s_out_chunk[produced * OUT_CH + c] = (int16_t)(a + (b - a) * frac);
         }
         produced++;
         s_t += step;
+        if (produced == RESAMPLE_CHUNK) {
+            send_pcm_chunk(s_out_chunk, produced);
+            produced = 0;
+        }
     }
 
     s_t -= samples;
@@ -118,8 +117,9 @@ static size_t resample_frame(const int16_t *pcm, int samples, int channels, int 
     for (int c = 0; c < OUT_CH; c++) {
         s_last[c] = sample_at(pcm, samples - 1, c, channels);
     }
-
-    return produced;
+    if (produced > 0) {
+        send_pcm_chunk(s_out_chunk, produced);
+    }
 }
 
 /* Dang phat (file local MP3 hoac Opus stream tu S3)? */
@@ -163,13 +163,10 @@ static bool refill_or_resync(FILE *file, uint8_t *in, size_t *len, bool *eof)
     return false;
 }
 
-/*
- * Vong lap giai ma chung.
- * to_ring = true : day PCM vao ring cho A2DP (dung khi dang phat).
- * to_ring = false: chi dem sample (dung cho test giai ma).
- */
+/* Vong lap giai ma: doc MP3 tu file -> resample -> day PCM vao ring cho A2DP.
+ * Chay toi khi het file (EOF) hoac mp3_player_stop(). */
 static void decode_loop(FILE *file, HMP3Decoder dec, uint8_t *in, int16_t *pcm,
-                        int16_t *out, bool to_ring, decode_stats_t *st)
+                        decode_stats_t *st)
 {
     bool eof = false;
     size_t len = fill_input(file, in, 0, &eof);
@@ -177,17 +174,15 @@ static void decode_loop(FILE *file, HMP3Decoder dec, uint8_t *in, int16_t *pcm,
     s_t = 0;
     memset(s_last, 0, sizeof(s_last));
 
-    while (to_ring ? playback_active() : true) {
+    while (playback_active()) {
         /* Pause: block here so the file position is preserved.  A2DP keeps
          * asking for PCM but mp3_player_read() returns 0 -> the data callback
          * sends silence, which is exactly what a paused source should do. */
-        if (to_ring) {
-            while (playback_active() && s_paused) {
-                vTaskDelay(pdMS_TO_TICKS(20));
-            }
-            if (!playback_active()) {
-                break;
-            }
+        while (playback_active() && s_paused) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        if (!playback_active()) {
+            break;
         }
 
         if (len < 4) {
@@ -251,19 +246,7 @@ static void decode_loop(FILE *file, HMP3Decoder dec, uint8_t *in, int16_t *pcm,
             int samples = (info.nChans > 0) ? info.outputSamps / info.nChans : 0;
 
             if (samples > 0 && samples <= MAX_SRC_SAMPLES) {
-                size_t out_samples = resample_frame(pcm, samples, info.nChans,
-                                                    info.samprate, out, OUT_SAMPLES);
-                size_t bytes = out_samples * OUT_CH * sizeof(int16_t);
-
-                if (to_ring) {
-                    size_t sent = 0;
-                    while (sent < bytes && playback_active() && !s_paused) {
-                        sent += xStreamBufferSend(s_ring, (uint8_t *)out + sent, bytes - sent,
-                                                  pdMS_TO_TICKS(100));
-                    }
-                } else {
-                    st->pcm_samples += out_samples;
-                }
+                resample_frame_to_ring(pcm, samples, info.nChans, info.samprate);
 
                 st->frames++;
                 if (st->frames == 1) {
@@ -273,9 +256,13 @@ static void decode_loop(FILE *file, HMP3Decoder dec, uint8_t *in, int16_t *pcm,
                     ESP_LOGI(TAG, "Frame dau: %d Hz, %d kenh, %d kbps",
                              info.samprate, info.nChans, info.bitrate / 1000);
                 }
-                if (to_ring && st->frames == 200) {
-                    ESP_LOGI(TAG, "stack con lai: %u byte",
-                             (unsigned)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)));
+                if (st->frames == 200) {
+                    ESP_LOGI(TAG, "RAM: stack con %u B, free %u B, block lon nhat %u B",
+                             (unsigned)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)),
+                             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL |
+                                                              MALLOC_CAP_8BIT),
+                             (unsigned)heap_caps_get_largest_free_block(
+                                 MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
                 }
             }
         } else if (rc != ERR_MP3_MAINDATA_UNDERFLOW) {
@@ -297,9 +284,8 @@ esp_err_t mp3_player_init(void)
     }
 
     if (s_ring == NULL) {
-        /* Cap dong 1 lan luc init (main goi truoc bt_a2dp_init khi heap con
-         * trong); static .bss 48 KB khong vua DRAM 320 KB cua WROOM.
-         * Thu 16 KB truoc, giam dan khi heap chat (BT A2DP buffers). */
+        /* Cap khi test local da giai phong bo dem Opus; giam dan neu heap
+         * dang co cac block BT A2DP can thiet. */
         for (size_t want = MP3_STREAM_RING_TRY_BYTES;
              want >= MP3_STREAM_RING_MIN_BYTES; want -= 4 * 1024) {
             s_ring = xStreamBufferCreate(want, OUT_CH * sizeof(int16_t));
@@ -321,9 +307,7 @@ esp_err_t mp3_player_init(void)
         }
     }
 
-    /* Khong tao player_task o day: task can 8 KB stack nhung chi dung khi
-     * phat MP3 local. O stream mode (S3 decode) task khong bao gio chay ->
-     * de viec tao trong mp3_player_start() de tiet kiem ~8 KB heap cho BT. */
+    /* Chi tao ring va semaphore o day; task chi tao luc bat dau phat. */
     return ESP_OK;
 }
 
@@ -337,6 +321,10 @@ static void player_task(void *arg)
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 
         if (!s_running) {
+            s_task_finished = true;
+            if (s_done != NULL) {
+                xSemaphoreGive(s_done);
+            }
             continue;
         }
 
@@ -351,18 +339,19 @@ static void player_task(void *arg)
             heap_caps_free(pcm);
             in = NULL;
             pcm = NULL;
+            s_failed = true;
             s_running = false;
+            s_task_finished = true;
             xSemaphoreGive(s_done);
             continue;
         }
 
-        /* Lap file gapless: het file -> fopen lai ngay, decoder init lai
-         * nhanh, ring KHONG reset -> A2DP doc tail buffer trong luc decoder
-         * nap frame dau (~93 ms ring du de lap khe ho). */
+        /* Reopen file only in loop mode; a device test plays one pass. */
         while (s_running) {
             FILE *f = fopen(s_path, "rb");
             if (f == NULL) {
                 ESP_LOGE(TAG, "Khong mo duoc '%s'", s_path);
+                s_failed = true;
                 s_running = false;
                 break;
             }
@@ -372,119 +361,40 @@ static void player_task(void *arg)
             HMP3Decoder dec = MP3InitDecoder();
             if (dec == NULL) {
                 ESP_LOGE(TAG, "Khong tao duoc bo giai ma");
+                s_failed = true;
                 fclose(f);
                 s_running = false;
                 break;
             }
 
             decode_stats_t st = {0};
-            decode_loop(f, dec, in, pcm, s_out, true, &st);
+            decode_loop(f, dec, in, pcm, &st);
             ESP_LOGI(TAG, "Het file (%lu frame MP3, %lu loi)",
                      (unsigned long)st.frames, (unsigned long)st.errors);
 
             MP3FreeDecoder(dec);
             fclose(f);
-            /* s_running van true -> het file that -> vong lap mo lai file.
-             * s_running false -> user da stop -> thoat. */
+            if (st.frames == 0) {
+                s_failed = true;
+                s_running = false;
+            } else if (!s_loop) {
+                s_running = false;
+            }
         }
 
         heap_caps_free(in);
         heap_caps_free(pcm);
         in = NULL;
         pcm = NULL;
+        s_task_finished = true;
         s_running = false;
         xSemaphoreGive(s_done);
     }
 }
 
-/* ------------------------------ test giai ma ------------------------------ */
-
-static char s_test_path[300];
-static mp3_selftest_result_t s_test_result;
-static SemaphoreHandle_t s_test_done;
-
-static void selftest_task(void *arg)
-{
-    (void)arg;
-
-    memset(&s_test_result, 0, sizeof(s_test_result));
-
-    FILE *f = fopen(s_test_path, "rb");
-    if (f == NULL) {
-        ESP_LOGE(TAG, "Khong mo duoc '%s'", s_test_path);
-        goto done;
-    }
-
-    HMP3Decoder dec = MP3InitDecoder();
-    if (dec == NULL) {
-        ESP_LOGE(TAG, "Khong tao duoc bo giai ma");
-        fclose(f);
-        goto done;
-    }
-
-    uint8_t *in = (uint8_t *)heap_caps_malloc(IN_CAP, MALLOC_CAP_8BIT);
-    int16_t *pcm = (int16_t *)heap_caps_malloc(
-        MAX_SRC_SAMPLES * 2 * sizeof(int16_t), MALLOC_CAP_8BIT);
-    if (in == NULL || pcm == NULL) {
-        ESP_LOGE(TAG, "Thieu RAM cho buffer decode MP3 (selftest)");
-        heap_caps_free(in);
-        heap_caps_free(pcm);
-        MP3FreeDecoder(dec);
-        fclose(f);
-        goto done;
-    }
-
-    decode_stats_t st = {0};
-    decode_loop(f, dec, in, pcm, s_out, false, &st);
-    heap_caps_free(in);
-    heap_caps_free(pcm);
-    MP3FreeDecoder(dec);
-    fclose(f);
-
-    s_test_result.frames = st.frames;
-    s_test_result.errors = st.errors;
-    s_test_result.pcm_samples = st.pcm_samples;
-    s_test_result.duration_ms = (uint32_t)((uint64_t)st.pcm_samples * 1000 / OUT_HZ);
-    s_test_result.sample_rate = st.sample_rate;
-    s_test_result.channels = st.channels;
-    s_test_result.bitrate_kbps = st.bitrate_kbps;
-    s_test_result.ok = (st.frames > 0);
-
-done:
-    xSemaphoreGive(s_test_done);
-    vTaskDelete(NULL);
-}
-
-esp_err_t mp3_player_selftest(const char *path, mp3_selftest_result_t *out)
-{
-    if (s_running || path == NULL || out == NULL) {
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    if (s_test_done == NULL) {
-        s_test_done = xSemaphoreCreateBinary();
-        if (s_test_done == NULL) {
-            return ESP_ERR_NO_MEM;
-        }
-    }
-
-    snprintf(s_test_path, sizeof(s_test_path), "%s", path);
-    if (xTaskCreatePinnedToCore(selftest_task, "mp3_selftest", PLAYER_TASK_STACK,
-                                NULL, 5, NULL, 1) != pdPASS) {
-        return ESP_ERR_NO_MEM;
-    }
-
-    if (xSemaphoreTake(s_test_done, pdMS_TO_TICKS(120000)) != pdTRUE) {
-        return ESP_ERR_TIMEOUT;
-    }
-
-    *out = s_test_result;
-    return out->ok ? ESP_OK : ESP_FAIL;
-}
-
 /* ------------------------------ API phat nhac ------------------------------ */
 
-esp_err_t mp3_player_start(const char *path)
+static esp_err_t mp3_player_start_mode(const char *path, bool loop)
 {
     if (path == NULL || s_running) {
         return ESP_ERR_INVALID_STATE;
@@ -512,32 +422,62 @@ esp_err_t mp3_player_start(const char *path)
     xSemaphoreTake(s_done, 0);          /* xoa tin hieu "xong" cu */
 
     s_paused = false;
+    s_loop = loop;
+    s_failed = false;
+    s_task_finished = false;
     s_running = true;
     xTaskNotifyGive(s_task);
     return ESP_OK;
+}
+
+esp_err_t mp3_player_start(const char *path)
+{
+    return mp3_player_start_mode(path, true);
+}
+
+esp_err_t mp3_player_start_once(const char *path)
+{
+    return mp3_player_start_mode(path, false);
 }
 
 void mp3_player_stop(void)
 {
     s_paused = false;
 
-    if (!s_running) {
-        if (s_ring != NULL) {
-            xStreamBufferReset(s_ring);
+    if (s_running) {
+        s_running = false;
+        if (s_task != NULL) {
+            xTaskNotifyGive(s_task);
         }
-        return;
     }
-
-    s_running = false;
-
-    /* Cho task nha bo dem va ket thuc file hien tai (toi da 1 giay) */
-    if (s_done != NULL) {
-        xSemaphoreTake(s_done, pdMS_TO_TICKS(1000));
+    if (!s_task_finished && s_done != NULL) {
+        xSemaphoreTake(s_done, pdMS_TO_TICKS(3000));
     }
 
     if (s_ring != NULL) {
         xStreamBufferReset(s_ring);
     }
+}
+
+esp_err_t mp3_player_deinit(void)
+{
+    mp3_player_stop();
+    if (!s_task_finished) {
+        return ESP_ERR_TIMEOUT;
+    }
+    if (s_task != NULL) {
+        vTaskDelete(s_task);
+        s_task = NULL;
+    }
+    if (s_ring != NULL) {
+        vStreamBufferDelete(s_ring);
+        s_ring = NULL;
+    }
+    if (s_done != NULL) {
+        vSemaphoreDelete(s_done);
+        s_done = NULL;
+    }
+    return ESP_OK;
 }
 
 int32_t mp3_player_read(void *buf, int32_t len)
@@ -556,6 +496,23 @@ bool mp3_player_is_running(void)
     return s_running;
 }
 
+bool mp3_player_has_data(void)
+{
+    return s_running ||
+           (s_ring != NULL && xStreamBufferBytesAvailable(s_ring) > 0);
+}
+
+bool mp3_player_is_drained(void)
+{
+    return !s_running &&
+           (s_ring == NULL || xStreamBufferBytesAvailable(s_ring) == 0);
+}
+
+bool mp3_player_failed(void)
+{
+    return s_failed;
+}
+
 void mp3_player_pause(void)
 {
     if (s_running) {
@@ -572,5 +529,3 @@ bool mp3_player_is_paused(void)
 {
     return s_running && s_paused;
 }
-
-#endif /* DEBUG_MODE */

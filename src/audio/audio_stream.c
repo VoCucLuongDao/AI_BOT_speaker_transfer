@@ -17,14 +17,23 @@
 #include "esp_log.h"
 #include "esp_system.h"
 #include "audio_stream.h"
+#include "bt_link.h"
 #include "opus.h"
 
 #define TAG                 "audio_stream"
 #define OUT_HZ              44100
 #define OUT_CH              2
 #define OUT_SAMPLES         1280            /* du cho slice resample lon nhat */
-#define PCM_RING_TRY_BYTES   (32 * 1024)   /* ~186 ms PCM stereo 44.1k; hap thu jitter A2DP/SBC bursty. Fallback 16K->8K->4K neu heap khong du. */
-#define PCM_RING_MIN_BYTES   (4 * 1024)    /* fallback sau khi giam budget */
+#define PCM_RING_TRY_BYTES   (8 * 1024)    /* ~46 ms PCM stereo 44.1k */
+#define PCM_RING_MIN_BYTES   (4 * 1024)
+#define OPUS_DECODE_MS       60
+#define OPUS_PCM_RESERVE_RATE 24000
+/* `uxTaskGetStackHighWaterMark` tra ve so byte CON TRONG (khong phai da dung):
+ * log cu `stack HWM=1748 byte` tren stack 10 KB => opus_decode da dung ~8.5 KB.
+ * Vi vay KHONG duoc cat stack: ha xuong 5 KB lam log ra `stack HWM=0 byte` roi
+ * `RTCWDT_RTC_RESET` (tran stack). Giu 10 KB; heap duoc giai phong bang patch
+ * `BTC_MEDIA_AA_BUF_SIZE` 4112 -> 768 (xem scripts/patch_idf_a2dp_buf.py). */
+#define OPUS_DECODE_TASK_STACK (10 * 1024)
 
 static StreamBufferHandle_t s_pcm_ring; /* PCM 44.1k stereo sau decode Opus tu S3 */
 static size_t s_pcm_ring_bytes;         /* suc chua thuc te cua s_pcm_ring */
@@ -32,9 +41,15 @@ static volatile bool s_pcm_mode;        /* dang nhan Opus tu S3 */
 static volatile bool s_pcm_input_closed;/* S3 da gui OPUS_END */
 static volatile bool s_paused;          /* tam dung, decoder van chay de dong bo */
 
-/* Opus stream tu S3 (OPUS_DATA qua TCP, giai nen ngay trong luong ghi). */
+/* Opus stream tu S3 (OPUS_DATA qua TCP/UDP; decode tren worker rieng). */
 static OpusDecoder *s_opus_dec;
+static void *s_opus_dec_state;
+static size_t s_opus_dec_state_size;
+static bool s_opus_dec_owned;
 static int16_t *s_opus_pcm;      /* buffer PCM sau decode Opus */
+static bool s_opus_pcm_owned;
+static int16_t *s_opus_pcm_reserve;
+static size_t s_opus_pcm_reserve_size;
 static int s_opus_channels;
 static int s_opus_rate;          /* sample rate decoder xuat ra */
 static int s_opus_frame_samples; /* sample toi da/kenh moi frame decode */
@@ -42,6 +57,13 @@ static size_t s_opus_slice;      /* so sample/kenh moi lan resample */
 /* Thong ke chan doan: goi da giai ma, goi loi, dinh bien do PCM (0 = im lang). */
 static volatile uint32_t s_opus_packets;
 static volatile uint32_t s_opus_failures;
+static volatile uint32_t s_opus_ring_full;  /* frame bo vi ring PCM/hang doi day */
+/* UDP seq/PLC (protocol v3): datagram OPUS_DATA mang seq 16-bit. */
+static uint16_t s_udp_next_seq;
+static bool s_udp_seq_valid;
+static volatile uint32_t s_opus_lost;       /* so frame UDP bi mat (theo seq) */
+static volatile uint32_t s_opus_plc;        /* so frame PLC da chen */
+static volatile uint32_t s_opus_reorder;    /* so datagram cu/den tre bi bo */
 static volatile int s_opus_peak;
 static volatile uint32_t s_opus_pcm_bytes;
 static volatile uint32_t s_opus_clipped;  /* sample cham +-32767: dau hieu clip */
@@ -50,13 +72,15 @@ static volatile uint32_t s_opus_clipped;  /* sample cham +-32767: dau hieu clip 
  * giay sau connect/reconnect): giai nen ton RAM nhung Opus chi vai tram
  * byte/goi nen buffer nen re hon PCM rat nhieu. Packets duoc drain dan
  * theo toc do A2DP doc ring -> audio khong mat, chi tre vai giay. */
-#define OPUS_PKT_MAX_LEN    384     /* Opus frame <=60ms; goi thuc te ~80-240B */
-/* S3 mic streamer gui frame 20 ms (kOpusFrameSamples=480 @24kHz) ->
- * 64 goi ~ 1.28 s buffer, 32 goi chi ~0.64 s (khong du cho A2DP
- * media-control ~1-2 s sau connect -> drop goi -> tieng nhieu).
- * ~24.7 KB, cap phat luc boot tren heap nguyen ven. */
-#define OPUS_PENDING_TRY    32      /* ~0.64 s @ 20 ms/goi, ~12.4 KB (bot tu 40 de bu stack opus_dec 10 KB + giam bt_tcp 6 KB -> heap can bang) */
-#define OPUS_PENDING_MIN    24      /* ~0.5 s */
+/* Phai >= BT_LINK_PCM_CHUNK_LEN: S3 gui OPUS_DATA toi da 512 byte
+ * (1 frame Opus 20-60 ms o 24-48 kHz). Truoc day 384 -> frame >384B bi
+ * opus_stream_write tu choi lang le = mat audio. */
+#define OPUS_PKT_MAX_LEN    BT_LINK_PCM_CHUNK_LEN
+/* S3 mic/pcm streamer gui frame 20 ms (480 sample @24kHz).  Giu 4 goi
+ * (~0.08 s) thay vi 8 (~0.16 s): du de vuot jitter ngan, nhung bot ~2 KB
+ * heap cho buffer SBC cua A2DP (xem scripts/patch_idf_a2dp_buf.py). */
+#define OPUS_PENDING_TRY     4      /* ~0.08 s @ 20 ms/goi */
+#define OPUS_PENDING_MIN     2      /* ~0.04 s fallback */
 
 typedef struct {
     uint16_t len;
@@ -90,16 +114,19 @@ static void opus_decode_task(void *arg)
          * cho toi da ~1 goi decode (~3-5 ms) thay vi ca batch -> TCP recv
          * khong bi stall. Toi da 8 goi/lan thuc (du >> toc do 50 goi/s). */
         for (int i = 0; i < 8; i++) {
-            if (!s_pcm_mode || s_opus_dec == NULL || s_opus_pending == NULL ||
-                s_opus_pend_count == 0) {
+            if (s_opus_mux == NULL ||
+                xSemaphoreTake(s_opus_mux, portMAX_DELAY) != pdTRUE) {
                 break;
             }
-            if (s_opus_mux != NULL &&
-                xSemaphoreTake(s_opus_mux, portMAX_DELAY) == pdTRUE) {
-                if (s_pcm_mode && s_opus_dec != NULL && s_opus_pend_count > 0) {
-                    opus_drain_pending_locked(1);
-                }
-                xSemaphoreGive(s_opus_mux);
+            const bool can_drain = s_pcm_mode && s_opus_dec != NULL &&
+                                   s_opus_pending != NULL &&
+                                   s_opus_pend_count > 0;
+            if (can_drain) {
+                opus_drain_pending_locked(1);
+            }
+            xSemaphoreGive(s_opus_mux);
+            if (!can_drain) {
+                break;
             }
             taskYIELD();
         }
@@ -169,8 +196,58 @@ static size_t resample_frame(const int16_t *pcm, int samples, int channels, int 
 
 esp_err_t audio_stream_init(void)
 {
-    /* Tao san ring PCM + mutex de phat hien som thieu RAM, truoc khi
-     * Bluetooth chiem heap. */
+    if (s_opus_mux == NULL) {
+        s_opus_mux = xSemaphoreCreateMutex();
+        if (s_opus_mux == NULL) {
+            ESP_LOGE(TAG, "Khong tao duoc mutex Opus");
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    /* Reserve decoder memory before Bluetooth fragments the internal heap.
+     * audio_stream_release_buffers() frees this during local MP3 playback;
+     * reinitialization reserves it before recreating the larger buffers. */
+    if (s_opus_dec_state == NULL) {
+        /* Current S3 sources send mono. Keep the larger stereo path available
+         * through opus_decoder_create() only if a stereo stream is requested. */
+        const int decoder_state_size = opus_decoder_get_size(1);
+        if (decoder_state_size <= 0) {
+            ESP_LOGE(TAG, "Kich thuoc Opus decoder khong hop le: %d",
+                     decoder_state_size);
+            return ESP_FAIL;
+        }
+        s_opus_dec_state = heap_caps_malloc(
+            (size_t)decoder_state_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (s_opus_dec_state == NULL) {
+            /* Fragmentation at a later reconnect must not disable the whole
+             * Opus path. opus_stream_start() can still allocate a decoder
+             * dynamically when a contiguous reserved block is unavailable. */
+            ESP_LOGW(TAG, "Khong reserve duoc Opus decoder state %d byte; dung dynamic fallback",
+                     decoder_state_size);
+        } else {
+            s_opus_dec_state_size = (size_t)decoder_state_size;
+            ESP_LOGI(TAG, "Opus decoder state reserve %u byte (heap %u)",
+                     (unsigned)s_opus_dec_state_size,
+                     (unsigned)esp_get_free_heap_size());
+        }
+    }
+    /* Reserve the common 24 kHz mono decode scratch before BT fragments heap.
+     * Larger/stereo formats retain the existing dynamic-allocation fallback. */
+    if (s_opus_pcm_reserve == NULL) {
+        s_opus_pcm_reserve_size =
+            (size_t)OPUS_PCM_RESERVE_RATE * OPUS_DECODE_MS / 1000 *
+            sizeof(int16_t);
+        s_opus_pcm_reserve = heap_caps_malloc(
+            s_opus_pcm_reserve_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (s_opus_pcm_reserve == NULL) {
+            s_opus_pcm_reserve_size = 0;
+            ESP_LOGW(TAG, "Khong reserve duoc Opus PCM scratch; se cap phat khi stream start");
+        } else {
+            ESP_LOGI(TAG, "Opus PCM scratch reserve %u byte (heap %u)",
+                     (unsigned)s_opus_pcm_reserve_size,
+                     (unsigned)esp_get_free_heap_size());
+        }
+    }
+    /* Tao san ring PCM truoc khi Bluetooth chiem heap. */
     if (s_pcm_ring == NULL) {
         for (size_t want = PCM_RING_TRY_BYTES; want >= PCM_RING_MIN_BYTES;
              want /= 2) {
@@ -187,20 +264,13 @@ esp_err_t audio_stream_init(void)
             return ESP_ERR_NO_MEM;
         }
     }
-    if (s_opus_mux == NULL) {
-        s_opus_mux = xSemaphoreCreateMutex();
-        if (s_opus_mux == NULL) {
-            ESP_LOGE(TAG, "Khong tao duoc mutex Opus");
-            return ESP_ERR_NO_MEM;
-        }
-    }
-    /* Cap phat hang doi Opus NGAY luc boot: heap luc nay con nguyen ven
+    /* Cap phat hang doi Opus truoc Bluetooth: heap luc nay con nguyen ven
      * (~160 KB, truoc khi WiFi/BT phan manh). Neu cap phat luc stream start
-     * thi khoanh 12 KB cat giua heap dang von -> cac block 4 KB cua BT
+     * thi khoanh 12 KB cat giua heap dang von -> cac block 768 B cua BT
      * media (SBC) khong con cho contiguous -> malloc failed -> A2DP stall.
-     * Giu co dinh suot vong doi firmware (chi ~12 KB). */
+     * Giu suot Opus mode; release_buffers() giai phong khi test MP3. */
     if (s_opus_pending == NULL) {
-        for (int want = OPUS_PENDING_TRY; want >= OPUS_PENDING_MIN; want -= 8) {
+        for (int want = OPUS_PENDING_TRY; want >= OPUS_PENDING_MIN; want -= 2) {
             s_opus_pending = heap_caps_malloc(
                 (size_t)want * sizeof(opus_pending_t), MALLOC_CAP_8BIT);
             if (s_opus_pending != NULL) {
@@ -216,11 +286,12 @@ esp_err_t audio_stream_init(void)
         }
     }
     s_opus_pend_head = s_opus_pend_tail = s_opus_pend_count = 0;
-    /* Task decode rieng (stack 10 KB cho opus_decode ~9.5 KB), pin vao APP
-     * core de khong tranh CPU voi WiFi/BT tren PRO core. */
+    /* Keep margin for opus_decode's measured stack use; pin to APP core so
+     * decoding does not compete with WiFi/BT on PRO core. */
     if (s_opus_task == NULL) {
-        if (xTaskCreatePinnedToCore(opus_decode_task, "opus_dec", 10240, NULL,
-                                    12, &s_opus_task, 1) != pdPASS) {
+        if (xTaskCreatePinnedToCore(opus_decode_task, "opus_dec",
+                                    OPUS_DECODE_TASK_STACK, NULL, 12,
+                                    &s_opus_task, 1) != pdPASS) {
             ESP_LOGE(TAG, "Khong tao duoc opus_dec task");
             return ESP_ERR_NO_MEM;
         }
@@ -234,6 +305,42 @@ void audio_stream_stop(void)
     opus_stream_stop();
 }
 
+esp_err_t audio_stream_release_buffers(void)
+{
+    opus_stream_stop();
+    if (s_opus_mux == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (xSemaphoreTake(s_opus_mux, portMAX_DELAY) != pdTRUE) {
+        return ESP_FAIL;
+    }
+
+    /* Local MP3 playback does not use this worker. Delete it while holding
+     * the decoder mutex so its task stack is available to BT's SBC TX. */
+    if (s_opus_task != NULL) {
+        vTaskDelete(s_opus_task);
+        s_opus_task = NULL;
+    }
+
+    if (s_pcm_ring != NULL) {
+        vStreamBufferDelete(s_pcm_ring);
+        s_pcm_ring = NULL;
+        s_pcm_ring_bytes = 0;
+    }
+    heap_caps_free(s_opus_pending);
+    s_opus_pending = NULL;
+    s_opus_pend_max = 0;
+    s_opus_pend_head = s_opus_pend_tail = s_opus_pend_count = 0;
+    heap_caps_free(s_opus_dec_state);
+    s_opus_dec_state = NULL;
+    s_opus_dec_state_size = 0;
+    heap_caps_free(s_opus_pcm_reserve);
+    s_opus_pcm_reserve = NULL;
+    s_opus_pcm_reserve_size = 0;
+    xSemaphoreGive(s_opus_mux);
+    return ESP_OK;
+}
+
 int32_t audio_stream_read(void *buf, int32_t len)
 {
     if (buf == NULL || len <= 0) {
@@ -244,10 +351,8 @@ int32_t audio_stream_read(void *buf, int32_t len)
         return 0;
     }
     /* KHONG decode Opus trong ham nay: audio_stream_read chay trong A2DP
-     * data callback (BTC/BTA task, stack ~4.6 KB) trong khi opus_decode
-     * can ~9.5 KB -> stack overflow -> wild jump (InstrFetchProhibited).
-     * Moi viec decode chi dien ra o opus_stream_write (bt_tcp, stack 12 KB)
-     * va opus_stream_end; o day chi doc ring PCM. */
+     * callback. bt_tcp chi enqueue; opus_decode chay tren worker rieng voi
+     * stack 12 KB. Callback nay chi doc ring PCM. */
     StreamBufferHandle_t ring = s_pcm_ring;
     if (ring == NULL) {
         return 0;
@@ -259,7 +364,7 @@ int32_t audio_stream_read(void *buf, int32_t len)
         s_pcm_mode = false;
         s_pcm_input_closed = false;
         /* Giu s_opus_pending da cap phat tu init: free+alloc lai moi stream
-         * gay fragment heap -> BT media malloc 4112 fail. */
+         * gay fragment heap -> BT media malloc 768 fail. */
         s_opus_pend_head = s_opus_pend_tail = s_opus_pend_count = 0;
         ESP_LOGI(TAG, "Opus stream tu S3 ket thuc");
         return 0;
@@ -312,10 +417,12 @@ static StreamBufferHandle_t pcm_ring(void)
 }
 
 /* ------------------------------ Opus stream tu S3 ------------------------------
- * S3 doc mic -> PCM -> Opus encode, hoac forward voice Opus tu server.
+ * S3 encode mic/music -> Opus, hoac forward voice Opus tu server.
  * WROOM decode Opus -> PCM -> resample_frame -> s_pcm_ring (A2DP doc qua
- * audio_stream_read). OPUS_DATA di TCP (nho, can tin cay) nen khong co
- * seq-gap: mat goi TCP = stream dung han, khong can chen silence. */
+ * audio_stream_read). OPUS_DATA di UDP khi co IP S3 (real-time, khong
+ * retransmit): mat datagram = mat 1 frame, decoder tu decode tiep frame
+ * sau (khong co seq de phat hien gap). Fallback TCP bao toan du lieu khi
+ * chua biet IP WROOM hoac UDP send loi. */
 
 /* Cac Fs ma libopus decoder ho tro. */
 static int opus_valid_rate(int rate)
@@ -330,7 +437,6 @@ static int opus_valid_rate(int rate)
 
 /* Opus decode: voice server/mic = frame 20-60 ms -> cap 60 ms.
  * Frame lon hon (120 ms) se bi opus_decode tu choi, hiem gap trong thuc te. */
-#define OPUS_DECODE_MS       60
 /* Slice nho de resample_frame khong tran OUT_SAMPLES ke ca khi upsample
  * manh (8 kHz -> 44.1 kHz ~ x5.5). */
 #define OPUS_RESAMPLE_SLICE    192
@@ -348,18 +454,30 @@ esp_err_t opus_stream_start(int channels, int sample_rate)
     /* Dung stream cu truoc (neu con). */
     opus_stream_stop();
 
-    /* Decoder la phan bat buoc, ring co the co nho: tao decoder TRUOC ring de
-     * decoder co uu tien claim heap. */
+    /* Prefer the state reserved before Bluetooth startup. */
     int err = OPUS_OK;
-    ESP_LOGI(TAG, "opus_decoder_get_size(%d ch) = %u byte, heap %u, block %u",
-             channels, (unsigned)opus_decoder_get_size(channels),
+    const int decoder_state_size = opus_decoder_get_size(channels);
+    ESP_LOGI(TAG, "opus_decoder_get_size(%d ch) = %u byte, reserved %u, heap %u, block %u",
+             channels, (unsigned)decoder_state_size,
+             (unsigned)s_opus_dec_state_size,
              (unsigned)esp_get_free_heap_size(),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT |
                                                          MALLOC_CAP_INTERNAL));
-    OpusDecoder *dec = opus_decoder_create(rate, channels, &err);
+    OpusDecoder *dec = NULL;
+    bool dec_owned = false;
+    const bool use_reserved_state =
+        s_opus_dec_state != NULL &&
+        s_opus_dec_state_size >= (size_t)decoder_state_size;
+    if (use_reserved_state) {
+        dec = (OpusDecoder *)s_opus_dec_state;
+        err = opus_decoder_init(dec, rate, channels);
+    } else {
+        dec = opus_decoder_create(rate, channels, &err);
+        dec_owned = dec != NULL;
+    }
     if (dec == NULL || err != OPUS_OK) {
-        ESP_LOGE(TAG, "opus_decoder_create(%d Hz, %d ch) failed: %d (heap %u, block %u)",
-                 rate, channels, err,
+        ESP_LOGE(TAG, "opus decoder %s(%d Hz, %d ch) failed: %d (heap %u, block %u)",
+                 use_reserved_state ? "init" : "create", rate, channels, err,
                  (unsigned)esp_get_free_heap_size(),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT |
                                                              MALLOC_CAP_INTERNAL));
@@ -368,19 +486,33 @@ esp_err_t opus_stream_start(int channels, int sample_rate)
     const int frame_samples = rate * OPUS_DECODE_MS / 1000;  /* sample/kenh */
     const size_t pcm_bytes =
         (size_t)frame_samples * channels * sizeof(int16_t);
-    int16_t *pcm_buf = heap_caps_malloc(pcm_bytes, MALLOC_CAP_8BIT);
+    int16_t *pcm_buf = NULL;
+    bool pcm_owned = false;
+    if (s_opus_pcm_reserve != NULL &&
+        pcm_bytes <= s_opus_pcm_reserve_size) {
+        pcm_buf = s_opus_pcm_reserve;
+    } else {
+        pcm_buf = heap_caps_malloc(pcm_bytes, MALLOC_CAP_8BIT);
+        pcm_owned = pcm_buf != NULL;
+    }
     if (pcm_buf == NULL) {
         ESP_LOGE(TAG, "Thieu RAM cho Opus decode buffer %u byte",
                  (unsigned)pcm_bytes);
-        opus_decoder_destroy(dec);
+        if (dec_owned) {
+            opus_decoder_destroy(dec);
+        }
         return ESP_ERR_NO_MEM;
     }
 
     StreamBufferHandle_t ring = pcm_ring();
     if (ring == NULL) {
         ESP_LOGE(TAG, "Khong tao duoc ring PCM cho Opus");
-        opus_decoder_destroy(dec);
-        heap_caps_free(pcm_buf);
+        if (dec_owned) {
+            opus_decoder_destroy(dec);
+        }
+        if (pcm_owned) {
+            heap_caps_free(pcm_buf);
+        }
         return ESP_ERR_NO_MEM;
     }
 
@@ -391,11 +523,17 @@ esp_err_t opus_stream_start(int channels, int sample_rate)
     }
     /* Neu da co decoder cu (stream truoc chua stop) thi giai phong. */
     if (s_opus_dec != NULL) {
-        opus_decoder_destroy(s_opus_dec);
+        if (s_opus_dec_owned) {
+            opus_decoder_destroy(s_opus_dec);
+        }
     }
-    heap_caps_free(s_opus_pcm);
+    if (s_opus_pcm_owned) {
+        heap_caps_free(s_opus_pcm);
+    }
     s_opus_dec = dec;
+    s_opus_dec_owned = dec_owned;
     s_opus_pcm = pcm_buf;
+    s_opus_pcm_owned = pcm_owned;
     s_opus_channels = channels;
     s_opus_rate = rate;
     s_opus_frame_samples = frame_samples;
@@ -411,6 +549,12 @@ esp_err_t opus_stream_start(int channels, int sample_rate)
     s_paused = false;
     s_opus_packets = 0;
     s_opus_failures = 0;
+    s_opus_ring_full = 0;
+    s_opus_lost = 0;
+    s_opus_plc = 0;
+    s_opus_reorder = 0;
+    s_udp_seq_valid = false;
+    s_udp_next_seq = 0;
     s_opus_peak = 0;
     s_opus_pcm_bytes = 0;
     s_opus_clipped = 0;
@@ -427,12 +571,15 @@ esp_err_t opus_stream_start(int channels, int sample_rate)
 }
 
 /* Giai ma 1 goi Opus -> resample -> day vao ring PCM.
+ * length == 0 = frame PLC: opus_decode(NULL, 0) sinh frame noi suy tu
+ * trang thai decoder truoc do (cheo qua 1..5 goi UDP bi mat).
  * Tra ve: 0 = OK, 1 = goi loi (bo qua), 2 = ring day (dung drain). */
 static int opus_decode_packet(const uint8_t *data, size_t length)
 {
+    const bool plc = (length == 0);
     StreamBufferHandle_t ring = s_pcm_ring;
-    int decoded = opus_decode(s_opus_dec, data, (opus_int32)length, s_opus_pcm,
-                              s_opus_frame_samples, 0);
+    int decoded = opus_decode(s_opus_dec, plc ? NULL : data, (opus_int32)length,
+                              s_opus_pcm, s_opus_frame_samples, 0);
     {
         /* Do stack HWM sau decode: biet chinh xac opus_decode can bao nhieu
          * de chinh stack bt_tcp (task goi ham nay). */
@@ -445,12 +592,18 @@ static int opus_decode_packet(const uint8_t *data, size_t length)
         }
     }
     if (decoded <= 0) {
-        ++s_opus_failures;
-        ESP_LOGW(TAG, "opus_decode loi %d (%u byte)", decoded,
-                 (unsigned)length);
+        if (!plc) {
+            ++s_opus_failures;
+            ESP_LOGW(TAG, "opus_decode loi %d (%u byte)", decoded,
+                     (unsigned)length);
+        }
         return 1;
     }
-    ++s_opus_packets;
+    if (plc) {
+        ++s_opus_plc;
+    } else {
+        ++s_opus_packets;
+    }
     {
         /* Dinh bien do PCM sau decode: 0 => stream toan im lang (loi encoder
          * phia S3 hoac sai thu tu byte), >0 => co am thanh that. */
@@ -500,7 +653,7 @@ static int opus_decode_packet(const uint8_t *data, size_t length)
             size_t n = xStreamBufferSend(ring, out + sent, bytes - sent,
                                          pdMS_TO_TICKS(10));
             if (n == 0) {
-                ++s_opus_failures;
+                ++s_opus_ring_full;
                 return 2;
             }
             sent += n;
@@ -541,6 +694,43 @@ static void opus_drain_pending_locked(int max_packets)
     }
 }
 
+/* Dua 1 frame (hoac marker PLC khi length == 0) vao hang doi decode, giu
+ * dung thu tu. GOI KHI DANG GIU s_opus_mux. */
+static bool opus_enqueue_locked(const void *data, size_t length)
+{
+    if (s_opus_pending != NULL) {
+        /* Queue day (A2DP down qua lau) -> drop frame moi nhat. */
+        if (s_opus_pend_count >= s_opus_pend_max) {
+            ++s_opus_ring_full;
+            return false;
+        }
+        opus_pending_t *p = &s_opus_pending[s_opus_pend_tail];
+        if (length > 0) {
+            memcpy(p->data, data, length);
+        }
+        p->len = (uint16_t)length;
+        s_opus_pend_tail = (uint8_t)((s_opus_pend_tail + 1) % s_opus_pend_max);
+        ++s_opus_pend_count;
+        return true;
+    }
+    /* Khong du RAM cho hang doi: decode ngay. */
+    return opus_decode_packet((const uint8_t *)data, length) != 1;
+}
+
+/* GOI KHI DANG GIU s_opus_mux: danh thuc task decode (hoac drain truc tiep
+ * neu task chua tao duoc). */
+static void opus_kick_locked(void)
+{
+    if (s_opus_pending == NULL) {
+        return;
+    }
+    if (s_opus_task != NULL) {
+        xTaskNotifyGive(s_opus_task);
+    } else {
+        opus_drain_pending_locked(s_opus_pend_max);
+    }
+}
+
 bool opus_stream_write(const void *data, size_t length)
 {
     if (!s_pcm_mode || s_opus_dec == NULL || data == NULL || length == 0 ||
@@ -558,33 +748,69 @@ bool opus_stream_write(const void *data, size_t length)
     /* Check lai duoi mutex: stop tu task khac co the vua giai phong decoder
      * sau khi check o tren -> tranh decode bang con tro da free. */
     bool ok = (s_pcm_mode && s_opus_dec != NULL);
-    if (ok && s_opus_pending != NULL) {
-        /* Co hang doi: luon enqueue truoc (giu thu tu goi), roi drain.
-         * Queue day (A2DP down qua lau) -> drop goi moi nhat. */
-        if (s_opus_pend_count >= s_opus_pend_max) {
-            ++s_opus_failures;
-            ok = false;
-        } else {
-            opus_pending_t *p = &s_opus_pending[s_opus_pend_tail];
-            memcpy(p->data, data, length);
-            p->len = (uint16_t)length;
-            s_opus_pend_tail = (uint8_t)((s_opus_pend_tail + 1) % s_opus_pend_max);
-            ++s_opus_pend_count;
-        }
+    if (ok) {
+        /* Frame qua TCP (fallback): khong co seq. Neu sau do chuyen lai UDP,
+         * seq ben gui da nhay -> coi datagram ke tiep la baseline moi thay
+         * vi chen PLC cho ca khoang trang. */
+        s_udp_seq_valid = false;
+        ok = opus_enqueue_locked(data, length);
         /* Decode chay o opus_decode_task rieng: bt_tcp chi enqueue roi thoat
-         * ngay -> TCP recv khong bi stall boi decode+resample. Task se drain
-         * theo nhip rieng; queue day thi goi moi bi drop o nhanh enqueue. */
-        if (s_opus_task != NULL) {
-            xTaskNotifyGive(s_opus_task);
-        } else {
-            /* Task chua tao duoc: drain truc tiep nhu cu. */
-            opus_drain_pending_locked(s_opus_pend_max);
+         * ngay -> TCP recv khong bi stall boi decode+resample. */
+        opus_kick_locked();
+    }
+    if (s_opus_mux != NULL) {
+        xSemaphoreGive(s_opus_mux);
+    }
+    return ok;
+}
+
+/* UDP OPUS_DATA co seq: phat hien mat goi va chen PLC cho toi da
+ * BT_LINK_UDP_MAX_PLC frame. Goi tu bt_tcp (da tach 2 byte seq). */
+bool opus_stream_write_udp(uint16_t seq, const void *data, size_t length)
+{
+    if (!s_pcm_mode || s_opus_dec == NULL || data == NULL || length == 0 ||
+        length > OPUS_PKT_MAX_LEN) {
+        return false;
+    }
+    StreamBufferHandle_t ring = s_pcm_ring;
+    if (ring == NULL) {
+        return false;
+    }
+
+    if (s_opus_mux != NULL) {
+        xSemaphoreTake(s_opus_mux, portMAX_DELAY);
+    }
+    bool ok = (s_pcm_mode && s_opus_dec != NULL);
+    if (ok) {
+        if (!s_udp_seq_valid) {
+            /* Datagram dau tien cua phien: khong biet truoc do mat bao nhieu
+             * -> lay seq nay lam baseline, khong chen PLC. */
+            s_udp_seq_valid = true;
+            s_udp_next_seq = seq;
         }
-    } else if (ok) {
-        /* Khong du RAM cho hang doi: decode ngay. */
-        ok = opus_decode_packet((const uint8_t *)data, length) != 1;
-    } else {
-        ok = false;
+        const int16_t gap = (int16_t)(uint16_t)(seq - s_udp_next_seq);
+        if (gap > 0) {
+            s_opus_lost += (uint32_t)gap;
+            if (gap <= BT_LINK_UDP_MAX_PLC) {
+                /* 1..5 frame thieu: noi suy de tai khong bi "ho" ngan. */
+                for (int i = 0; i < gap && ok; ++i) {
+                    ok = opus_enqueue_locked(NULL, 0);
+                }
+            } else {
+                ESP_LOGW(TAG, "UDP mat %d frame (> %d) - resync, khong PLC",
+                         (int)gap, BT_LINK_UDP_MAX_PLC);
+            }
+        } else if (gap < 0) {
+            /* Datagram cu den tre (reorder): ring da co frame moi hon, phat
+             * them se lui audio -> bo. */
+            ++s_opus_reorder;
+            ok = true;
+        }
+        s_udp_next_seq = (uint16_t)(seq + 1);
+        if (gap >= 0) {
+            ok = opus_enqueue_locked(data, length) && ok;
+        }
+        opus_kick_locked();
     }
     if (s_opus_mux != NULL) {
         xSemaphoreGive(s_opus_mux);
@@ -620,11 +846,17 @@ void opus_stream_stop(void)
         xSemaphoreTake(s_opus_mux, portMAX_DELAY) == pdTRUE) {
         s_pcm_mode = false;
         if (s_opus_dec != NULL) {
-            opus_decoder_destroy(s_opus_dec);
+            if (s_opus_dec_owned) {
+                opus_decoder_destroy(s_opus_dec);
+            }
             s_opus_dec = NULL;
         }
-        heap_caps_free(s_opus_pcm);
+        s_opus_dec_owned = false;
+        if (s_opus_pcm_owned) {
+            heap_caps_free(s_opus_pcm);
+        }
         s_opus_pcm = NULL;
+        s_opus_pcm_owned = false;
         /* Giu pending queue cap phat tu init (xem audio_stream_init). */
         s_opus_pend_head = s_opus_pend_tail = s_opus_pend_count = 0;
         xSemaphoreGive(s_opus_mux);
@@ -654,6 +886,10 @@ void opus_stream_get_stats(opus_stream_stats_t *out)
                                  ? xStreamBufferBytesAvailable(s_pcm_ring) : 0;
     out->packets = s_opus_packets;
     out->failures = s_opus_failures;
+    out->ring_full = s_opus_ring_full;
+    out->lost = s_opus_lost;
+    out->plc = s_opus_plc;
+    out->reorder = s_opus_reorder;
     out->peak = s_opus_peak;
     out->clipped = s_opus_clipped;
     out->pcm_bytes = s_opus_pcm_bytes;

@@ -28,7 +28,7 @@ esp_err_t bt_a2dp_init(void);
 
 /* Bat dau quet thiet bi (inquiry ~13 giay). */
 esp_err_t bt_a2dp_start_scan(void);
-/* Save/load the last completed Bluetooth inquiry results in NVS. */
+/* Save/load devices that have connected successfully over A2DP in NVS. */
 esp_err_t bt_a2dp_save_device_cache(void);
 esp_err_t bt_a2dp_load_device_cache(void);
 /* Huy quet neu dang quet. */
@@ -38,6 +38,17 @@ bool bt_a2dp_is_scanning(void);
 
 int bt_a2dp_device_count(void);
 const bt_dev_t *bt_a2dp_device(int index);
+/* Danh sach thiet bi da tung ket noi thanh cong (NVS).  Dung de ket noi lai
+ * theo ten/BDA du lan quet gan nhat khong thay thiet bi do. */
+int bt_a2dp_saved_device_count(void);
+const bt_dev_t *bt_a2dp_saved_device(int index);
+/* Dua thiet bi vao danh sach dang dung (de bt_a2dp_connect dung duoc);
+ * tra ve index hoac -1 neu mang day. */
+int bt_a2dp_ensure_device(const bt_dev_t *dev);
+/* Ten thiet bi dang ket noi A2DP ("" neu chua ket noi / khong ro). */
+const char *bt_a2dp_peer_name(void);
+/* Kiem tra A2DP hien tai co ket noi toi thiet bi trong danh sach khong. */
+bool bt_a2dp_is_connected_to(int index);
 /* true neu Class of Device cho thay day la thiet bi audio (loa/tai nghe). */
 bool bt_a2dp_device_is_audio(int index);
 
@@ -70,6 +81,7 @@ esp_err_t bt_a2dp_volume_set(uint8_t pct);
 
 bool bt_a2dp_is_connected(void);
 bool bt_a2dp_is_streaming(void);
+bool bt_a2dp_data_callback_idle(void);
 
 /* RSSI (dBm) cua duong link A2DP dang ket noi; 127 = chua biet/chua ket noi. */
 int bt_a2dp_link_rssi(void);

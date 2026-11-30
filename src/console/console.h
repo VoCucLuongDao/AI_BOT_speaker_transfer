@@ -26,6 +26,8 @@ void console_flush_rx(void);
 void console_reply_begin(const uint8_t src[6], uint8_t seq);
 void console_reply_end(void);
 bool console_reply_active(void);
+/* Capture the active remote reply route for an asynchronous response. */
+bool console_reply_get_context(uint8_t src[6], uint8_t *seq);
 
 /* Bao ket qua scan/connect ve S3 (token "cm02-event:<name>"). */
 void console_send_event(const char *event);

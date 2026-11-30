@@ -185,6 +185,20 @@ bool console_reply_active(void)
     return s_reply_active;
 }
 
+bool console_reply_get_context(uint8_t src[6], uint8_t *seq)
+{
+    if (!s_reply_active) {
+        return false;
+    }
+    if (src != NULL) {
+        memcpy(src, s_reply_mac, sizeof(s_reply_mac));
+    }
+    if (seq != NULL) {
+        *seq = s_reply_seq;
+    }
+    return true;
+}
+
 void console_send_event(const char *event)
 {
     if (!s_reply_active || event == NULL) {

@@ -73,18 +73,18 @@ void app_main(void)
     }
     ret = bt_a2dp_load_device_cache();
     if (ret == ESP_OK) {
-        console_printf("Da nap danh sach Bluetooth da luu (%d thiet bi).\r\n",
+        console_printf("Da nap %d thiet bi A2DP tung ket noi thanh cong tu NVS.\r\n",
                        bt_a2dp_device_count());
     } else if (ret == ESP_ERR_NVS_NOT_FOUND) {
-        console_printf("Chua co danh sach Bluetooth da luu; cm01 de quet.\r\n");
+        console_printf("Chua co thiet bi A2DP da ket noi trong NVS; cm01 de quet.\r\n");
     } else {
-        console_printf("Nap danh sach Bluetooth da luu that bai: %s\r\n",
+        console_printf("Nap danh sach thiet bi A2DP da ket noi that bai: %s\r\n",
                        esp_err_to_name(ret));
     }
     console_printf("Bluetooth san sang (ten: \"%s\")\r\n", BT_SPEAKER_NAME);
 
     /* Wi-Fi STA client joins the S3 SoftAP and opens a TCP control link. */
-    console_printf("Ket noi Wi-Fi AP %s cua ESP32-S3...\r\n", AI_BOT_AP_SSID);
+    console_printf("Ket noi Wi-Fi AP %s cua ESP32-S3...\r\n", BT_LINK_AP_SSID);
     bt_link_set_command_handler(commands_on_remote);
     ret = bt_link_init();
     if (ret == ESP_OK) {

@@ -104,7 +104,7 @@ static void debug_print_menu(void)
 {
     console_printf("\r\n===== WROOM DEBUG: MP3 local (SPIFFS) -> Bluetooth =====\r\n");
     console_printf("0) [cm00] In lai menu\r\n");
-    console_printf("1) [cm01] Quet thiet bi Bluetooth -> luu flash\r\n");
+    console_printf("1) [cm01] Quet Bluetooth tam thoi -> chon thiet bi\r\n");
     console_printf("2) [cm02] Play music\r\n");
     console_printf("3) [cm03] Doi bai (giu ket noi A2DP)\r\n");
     console_printf("4) [cm04] Trang thai he thong\r\n");
@@ -116,7 +116,7 @@ static void debug_print_menu(void)
 static void debug_print_help(void)
 {
     console_printf("---- Lenh DEBUG_MODE (MP3 local) ----\r\n");
-    console_printf("  cm01 / scan      quet Bluetooth (~13s), xoa ds cu, luu NVS\r\n");
+    console_printf("  cm01 / scan      quet tam thoi (~13s); chi luu thiet bi ket noi thanh cong\r\n");
     console_printf("  cm02             play music: chon loa + file (neu chua co) -> phat lap; 'q'+Enter dung\r\n");
     console_printf("  cm03             doi file khac, giu nguyen ket noi A2DP\r\n");
     console_printf("  cm04             trang thai he thong + chon tiep tuc/huy ket noi\r\n");

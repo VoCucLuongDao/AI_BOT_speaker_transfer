@@ -1,4 +1,4 @@
-# Tao anh SPIFFS tu thu muc data\ va nap vao partition 'storage' (0x110000, 0x2E0000).
+# Tao anh SPIFFS tu thu muc data\ va nap vao partition 'storage' (0x210000, 0x1F0000).
 # Cach dung:
 #   powershell -ExecutionPolicy Bypass -File tools\upload_fs.ps1 -Port COM3
 # Truoc khi chay: dong Serial Monitor / Hercules / platformio device monitor dang giu cong COM.

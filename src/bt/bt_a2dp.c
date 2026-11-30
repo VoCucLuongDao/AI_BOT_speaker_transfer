@@ -12,7 +12,9 @@
 #include "esp_bt.h"
 #include "esp_bt_device.h"
 #include "esp_bt_main.h"
+#include "esp_coexist.h"
 #include "esp_gap_bt_api.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -24,9 +26,7 @@
 #include "bt_a2dp.h"
 #include "bt_link.h"
 #include "config.h"
-#if DEBUG_MODE
 #include "mp3_player.h"
-#endif
 
 #define TAG                 "BT"
 #define LOCAL_DEVICE_NAME   BT_SPEAKER_NAME
@@ -34,7 +34,7 @@
 #define DEVICE_CACHE_NAMESPACE "bt_devices"
 #define DEVICE_CACHE_KEY       "cache"
 #define DEVICE_CACHE_MAGIC     0x42544456
-#define DEVICE_CACHE_VERSION   1
+#define DEVICE_CACHE_VERSION   2
 
 /* Am luong (AVRCP absolute volume 0-127) luu NVS theo % 0-100. */
 #define VOLUME_NVS_NAMESPACE   "bt_settings"
@@ -47,6 +47,8 @@
 
 static bt_dev_t s_devs[BT_MAX_DEVICES];
 static volatile int s_dev_count;
+static bt_dev_t s_saved_devs[BT_MAX_DEVICES];
+static uint8_t s_saved_dev_count;
 static volatile bool s_scanning;
 static volatile bool s_scan_done;
 
@@ -270,6 +272,11 @@ static void gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
         break;
     case ESP_BT_GAP_ACL_CONN_CMPL_STAT_EVT:        /* st 0x04 = page timeout, 0x05/0x06 = loi xac thuc, 0x00 = OK */
         if (param->acl_conn_cmpl_stat.stat != ESP_BT_STATUS_SUCCESS) {
+            char line[64];
+            snprintf(line, sizeof(line),
+                     "a2dp: ACL connect failed status=0x%02x",
+                     (unsigned)param->acl_conn_cmpl_stat.stat);
+            bt_link_broadcast_status(line);
             ESP_LOGW(TAG, "ACL connect that bai: stat 0x%02x",
                      (unsigned)param->acl_conn_cmpl_stat.stat);
         } else {
@@ -339,20 +346,38 @@ static uint32_t s_feed_calls;
 static uint32_t s_feed_empty;
 static uint32_t s_feed_bytes;
 static bool s_underrun_reported;
+static portMUX_TYPE s_feed_cb_mux = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t s_feed_cb_active;
+
+/* WiFi va BT Classic dung chung radio (coex). IDF khong he bao cho coex biet
+ * A2DP dang stream (khong thay ESP_COEX_BT_ST_A2DP_STREAMING o dau trong
+ * bluedroid), nen WiFi (beacon 102 ms + ACK/Opus) chen vao giua cac goi ACL ->
+ * L2CAP nghen -> TxAaQ A2DP day len. Moi phan tu TxAaQ la mot khoi 768 byte
+ * (BTC_MEDIA_AA_BUF_SIZE, da patch tu 4112 qua 1040 xuong 768), nen queue
+ * cang sau thi heap noi bo (~30 KB) cang de that bai -> "no buffer TxCnt N".
+ * Bao trang thai stream de
+ * coex uu tien BT. */
+static void coex_stream(bool on)
+{
+    if (on) {
+        esp_coex_status_bit_set(ESP_COEX_ST_TYPE_BT, ESP_COEX_BT_ST_A2DP_STREAMING);
+    } else {
+        esp_coex_status_bit_clear(ESP_COEX_ST_TYPE_BT, ESP_COEX_BT_ST_A2DP_STREAMING);
+    }
+}
 
 static int32_t a2d_data_cb(uint8_t *buf, int32_t len)
 {
     if (buf == NULL || len <= 0) {
         return 0;
     }
-#if DEBUG_MODE
-    /* DEBUG_MODE: uu tien MP3 local tu SPIFFS; khi khong phat MP3 thi
-     * doc Opus stream tu S3 (audio_stream_read tra 0 neu khong co stream). */
-    int32_t n = mp3_player_is_running() ? mp3_player_read(buf, len)
-                                      : audio_stream_read(buf, len);
-#else
-    int32_t n = audio_stream_read(buf, len);
-#endif
+    portENTER_CRITICAL(&s_feed_cb_mux);
+    s_feed_cb_active++;
+    portEXIT_CRITICAL(&s_feed_cb_mux);
+
+    /* Local playback remains the source until its buffered PCM is drained. */
+    int32_t n = mp3_player_has_data() ? mp3_player_read(buf, len)
+                                     : audio_stream_read(buf, len);
     if (n < len) {
         memset(buf + n, 0, (size_t)(len - n));   /* underrun -> im lang */
     }
@@ -385,11 +410,21 @@ static int32_t a2d_data_cb(uint8_t *buf, int32_t len)
             (s_state == BT_A2DP_STATE_CONNECTED || s_state == BT_A2DP_STATE_STREAMING)) {
             esp_bt_gap_read_rssi_delta(s_peer_bda);
         }
-        ESP_LOGI(TAG, "feed: %lu lan goi (len %ld), %lu lan ring rong, %lu byte doc duoc (heap %u, rssi %d)",
+        /* heap/block: neu block < 768 thi Bluedroid khong cap duoc buffer SBC
+         * -> dung luc do log se co "no buffer TxCnt N". 32bit la phan IRAM
+         * (khong dung cho buffer byte) de phan biet thieu RAM that su voi
+         * chi thieu mot block lien tuc. */
+        ESP_LOGI(TAG, "feed: %lu lan goi (len %ld), %lu ring rong, %lu byte (heap %u, block %u, 32bit %u, rssi %d)",
                  (unsigned long)s_feed_calls, (long)len, (unsigned long)s_feed_empty,
                  (unsigned long)s_feed_bytes,
-                 (unsigned)esp_get_free_heap_size(), (int)s_link_rssi);
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_32BIT),
+                 (int)s_link_rssi);
     }
+    portENTER_CRITICAL(&s_feed_cb_mux);
+    s_feed_cb_active--;
+    portEXIT_CRITICAL(&s_feed_cb_mux);
     return len;
 }
 
@@ -415,10 +450,27 @@ static void a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
             }
             {
                 char line[BT_LINK_TEXT_LEN];
-                snprintf(line, sizeof(line), "a2dp: da ket noi (MTU %u)%s",
-                         (unsigned)param->conn_stat.audio_mtu,
-                         s_suspended ? " dang pause" : "");
-                bt_link_broadcast_status(line);
+                /* Kem ten thiet bi sau ' | peer=' de S3 biet dang ket noi
+                 * voi ai (hien thi + danh dau dung muc trong list BLE da
+                 * luu). Ten lay tu cache quet theo BDA. */
+                const char *pn = "";
+                for (int i = 0; i < s_dev_count; i++) {
+                    if (memcmp(s_devs[i].bda, s_peer_bda, ESP_BD_ADDR_LEN) == 0) {
+                        pn = s_devs[i].name;
+                        break;
+                    }
+                }
+                if (pn[0] != '\0') {
+                    snprintf(line, sizeof(line), "a2dp: da ket noi (MTU %u)%s | peer=%s",
+                             (unsigned)param->conn_stat.audio_mtu,
+                             s_suspended ? " dang pause" : "", pn);
+                } else {
+                    snprintf(line, sizeof(line), "a2dp: da ket noi (MTU %u)%s",
+                             (unsigned)param->conn_stat.audio_mtu,
+                             s_suspended ? " dang pause" : "");
+                }
+                bt_link_broadcast_status_code(BT_LINK_STATUS_A2DP_CONNECTED,
+                                              line);
             }
             break;
         case ESP_A2D_CONNECTION_STATE_DISCONNECTING:
@@ -426,13 +478,25 @@ static void a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
             break;
         case ESP_A2D_CONNECTION_STATE_DISCONNECTED:
             s_start_pending = false;
-            bt_link_broadcast_status("a2dp: da ngat ket noi");
+            coex_stream(false);
             if (s_state == BT_A2DP_STATE_CONNECTING) {
                 s_state = BT_A2DP_STATE_FAILED;
-                ESP_LOGW(TAG, "Ket noi A2DP that bai");
+                char line[64];
+                snprintf(line, sizeof(line),
+                         "a2dp: connection failed reason=%d",
+                         (int)param->conn_stat.disc_rsn);
+                bt_link_broadcast_status_code(
+                    BT_LINK_STATUS_A2DP_DISCONNECTED, line);
+                ESP_LOGW(TAG, "Ket noi A2DP that bai (reason=%d)",
+                         (int)param->conn_stat.disc_rsn);
             } else if (s_state == BT_A2DP_STATE_CONNECTED || s_state == BT_A2DP_STATE_STREAMING) {
                 s_state = BT_A2DP_STATE_IDLE;
                 s_link_rssi = 127;
+                char line[64];
+                snprintf(line, sizeof(line), "a2dp: disconnected reason=%d",
+                         (int)param->conn_stat.disc_rsn);
+                bt_link_broadcast_status_code(
+                    BT_LINK_STATUS_A2DP_DISCONNECTED, line);
                 const bool abnormal =
                     param->conn_stat.disc_rsn == ESP_A2D_DISC_RSN_ABNORMAL;
                 ESP_LOGW(TAG, "Da ngat ket noi A2DP (%s)",
@@ -446,6 +510,9 @@ static void a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
                     ESP_LOGW(TAG, "A2DP mat bat thuong -> tu noi lai trong 300s");
                     bt_link_broadcast_status("a2dp: mat ket noi, dang thu noi lai");
                 }
+            } else {
+                bt_link_broadcast_status_code(BT_LINK_STATUS_A2DP_DISCONNECTED,
+                                              "a2dp: da ngat ket noi");
             }
             break;
         }
@@ -509,14 +576,18 @@ static void a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
         } else if (param->media_ctrl_stat.cmd == ESP_A2D_MEDIA_CTRL_START) {
             s_state = BT_A2DP_STATE_STREAMING;
             s_start_pending = false;
+            coex_stream(true);
             ESP_LOGI(TAG, "Bat dau stream A2DP");
-            bt_link_broadcast_status("a2dp: DA BAT DAU stream");
+            bt_link_broadcast_status_code(BT_LINK_STATUS_A2DP_STREAMING,
+                                          "a2dp: DA BAT DAU stream");
             /* Bao S3 duong audio da san sang: bat dau bom OPUS_DATA. */
-            bt_link_broadcast_status("opus:a2dp-ready");
+            bt_link_broadcast_status_code(BT_LINK_STATUS_OPUS_A2DP_READY,
+                                          "opus:a2dp-ready");
         } else if (param->media_ctrl_stat.cmd == ESP_A2D_MEDIA_CTRL_SUSPEND) {
             if (s_state == BT_A2DP_STATE_STREAMING) {
                 s_state = BT_A2DP_STATE_CONNECTED;
             }
+            coex_stream(false);
         }
         break;
 
@@ -524,11 +595,13 @@ static void a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
         if (param->audio_stat.state == ESP_A2D_AUDIO_STATE_STARTED) {
             if (!s_suspended) {
                 s_state = BT_A2DP_STATE_STREAMING;
+                coex_stream(true);
             }
         } else if (param->audio_stat.state == ESP_A2D_AUDIO_STATE_SUSPEND) {
             if (s_state == BT_A2DP_STATE_STREAMING) {
                 s_state = BT_A2DP_STATE_CONNECTED;
             }
+            coex_stream(false);
         }
         break;
 
@@ -566,7 +639,8 @@ static void reconnect_timer_cb(TimerHandle_t t)
             esp_a2d_source_disconnect(s_peer_bda);
         }
         bt_a2dp_disconnect();
-        bt_link_broadcast_status("a2dp: da ngat ket noi");
+        bt_link_broadcast_status_code(BT_LINK_STATUS_A2DP_DISCONNECTED,
+                                      "a2dp: da ngat ket noi");
         return;
     }
     if (s_state != BT_A2DP_STATE_IDLE && s_state != BT_A2DP_STATE_FAILED) {
@@ -692,8 +766,7 @@ esp_err_t bt_a2dp_start_scan(void)
     if (s_scanning) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (s_state == BT_A2DP_STATE_CONNECTED || s_state == BT_A2DP_STATE_STREAMING ||
-        s_state == BT_A2DP_STATE_CONNECTING) {
+    if (s_state == BT_A2DP_STATE_CONNECTING) {
         return ESP_ERR_INVALID_STATE;
     }
     s_dev_count = 0;
@@ -708,7 +781,7 @@ esp_err_t bt_a2dp_start_scan(void)
     return ret;
 }
 
-esp_err_t bt_a2dp_save_device_cache(void)
+static esp_err_t save_connected_device_cache(void)
 {
     nvs_handle_t handle;
     esp_err_t ret = nvs_open(DEVICE_CACHE_NAMESPACE, NVS_READWRITE, &handle);
@@ -719,8 +792,9 @@ esp_err_t bt_a2dp_save_device_cache(void)
     bt_device_cache_t cache = {0};
     cache.magic = DEVICE_CACHE_MAGIC;
     cache.version = DEVICE_CACHE_VERSION;
-    cache.count = (uint8_t)s_dev_count;
-    memcpy(cache.devices, s_devs, (size_t)s_dev_count * sizeof(s_devs[0]));
+    cache.count = s_saved_dev_count;
+    memcpy(cache.devices, s_saved_devs,
+           (size_t)s_saved_dev_count * sizeof(s_saved_devs[0]));
 
     ret = nvs_set_blob(handle, DEVICE_CACHE_KEY, &cache, sizeof(cache));
     if (ret == ESP_OK) {
@@ -728,9 +802,78 @@ esp_err_t bt_a2dp_save_device_cache(void)
     }
     nvs_close(handle);
     if (ret == ESP_OK) {
-        ESP_LOGI(TAG, "Da luu danh sach Bluetooth: %u thiet bi", (unsigned)cache.count);
+        ESP_LOGI(TAG, "Da luu %u thiet bi A2DP da ket noi vao NVS",
+                 (unsigned)cache.count);
     }
     return ret;
+}
+
+esp_err_t bt_a2dp_save_device_cache(void)
+{
+    if (!bt_a2dp_is_connected()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    bt_dev_t connected = {0};
+    bool found = false;
+    for (int i = 0; i < s_dev_count; i++) {
+        if (memcmp(s_devs[i].bda, s_peer_bda, ESP_BD_ADDR_LEN) == 0) {
+            connected = s_devs[i];
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        for (int i = 0; i < s_saved_dev_count; i++) {
+            if (memcmp(s_saved_devs[i].bda, s_peer_bda, ESP_BD_ADDR_LEN) == 0) {
+                connected = s_saved_devs[i];
+                found = true;
+                break;
+            }
+        }
+    }
+    if (!found) {
+        ESP_LOGE(TAG, "Khong luu duoc: khong tim thay thiet bi A2DP dang ket noi");
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    int saved_index = -1;
+    for (int i = 0; i < s_saved_dev_count; i++) {
+        if (memcmp(s_saved_devs[i].bda, connected.bda, ESP_BD_ADDR_LEN) == 0) {
+            saved_index = i;
+            break;
+        }
+    }
+    bool changed = false;
+    if (saved_index > 0) {
+        memmove(&s_saved_devs[1], &s_saved_devs[0],
+                (size_t)saved_index * sizeof(s_saved_devs[0]));
+        s_saved_devs[0] = connected;
+        changed = true;
+    } else if (saved_index == 0) {
+        if (strcmp(s_saved_devs[0].name, connected.name) != 0 ||
+            s_saved_devs[0].cod != connected.cod) {
+            s_saved_devs[0] = connected;
+            changed = true;
+        }
+    } else {
+        if (s_saved_dev_count < BT_MAX_DEVICES) {
+            memmove(&s_saved_devs[1], &s_saved_devs[0],
+                    (size_t)s_saved_dev_count * sizeof(s_saved_devs[0]));
+            s_saved_dev_count++;
+        } else {
+            memmove(&s_saved_devs[1], &s_saved_devs[0],
+                    (BT_MAX_DEVICES - 1) * sizeof(s_saved_devs[0]));
+        }
+        s_saved_devs[0] = connected;
+        changed = true;
+    }
+
+    if (!changed) {
+        return ESP_OK;
+    }
+
+    return save_connected_device_cache();
 }
 
 esp_err_t bt_a2dp_load_device_cache(void)
@@ -748,6 +891,23 @@ esp_err_t bt_a2dp_load_device_cache(void)
     if (ret != ESP_OK) {
         return ret;
     }
+    if (size == sizeof(cache) && cache.magic == DEVICE_CACHE_MAGIC &&
+        cache.version == 1) {
+        ret = nvs_open(DEVICE_CACHE_NAMESPACE, NVS_READWRITE, &handle);
+        if (ret != ESP_OK) {
+            return ret;
+        }
+        ret = nvs_erase_key(handle, DEVICE_CACHE_KEY);
+        if (ret == ESP_OK) {
+            ret = nvs_commit(handle);
+        }
+        nvs_close(handle);
+        if (ret != ESP_OK) {
+            return ret;
+        }
+        ESP_LOGI(TAG, "Da xoa cache scan cu; chi luu thiet bi ket noi thanh cong");
+        return ESP_ERR_NVS_NOT_FOUND;
+    }
     if (size != sizeof(cache) || cache.magic != DEVICE_CACHE_MAGIC ||
         cache.version != DEVICE_CACHE_VERSION || cache.count > BT_MAX_DEVICES) {
         ESP_LOGW(TAG, "Danh sach Bluetooth luu tren NVS khong hop le");
@@ -760,9 +920,14 @@ esp_err_t bt_a2dp_load_device_cache(void)
         }
     }
 
-    memcpy(s_devs, cache.devices, (size_t)cache.count * sizeof(s_devs[0]));
+    memcpy(s_saved_devs, cache.devices,
+           (size_t)cache.count * sizeof(s_saved_devs[0]));
+    s_saved_dev_count = cache.count;
+    memcpy(s_devs, s_saved_devs,
+           (size_t)s_saved_dev_count * sizeof(s_devs[0]));
     s_dev_count = cache.count;
-    ESP_LOGI(TAG, "Da nap danh sach Bluetooth tu NVS: %u thiet bi", (unsigned)cache.count);
+    ESP_LOGI(TAG, "Da nap %u thiet bi A2DP da ket noi tu NVS",
+             (unsigned)cache.count);
     return ESP_OK;
 }
 
@@ -794,6 +959,67 @@ const bt_dev_t *bt_a2dp_device(int index)
         return NULL;
     }
     return &s_devs[index];
+}
+
+/* Danh sach thiet bi da tung ket noi thanh cong (luu NVS).  Khac voi danh
+ * sach quet tam thoi: khong bi xoa moi lan 'scan', va van page duoc theo BDA
+ * ke ca khi loa khong quang ba o thoi diem hien tai. */
+int bt_a2dp_saved_device_count(void)
+{
+    return s_saved_dev_count;
+}
+
+const bt_dev_t *bt_a2dp_saved_device(int index)
+{
+    if (index < 0 || index >= s_saved_dev_count) {
+        return NULL;
+    }
+    return &s_saved_devs[index];
+}
+
+/* Dua mot thiet bi (vd. lay tu danh sach da luu) vao mang s_devs de
+ * bt_a2dp_connect(index) dung duoc.  Tra ve index, -1 neu mang day. */
+int bt_a2dp_ensure_device(const bt_dev_t *dev)
+{
+    if (dev == NULL) {
+        return -1;
+    }
+    for (int i = 0; i < s_dev_count; i++) {
+        if (memcmp(s_devs[i].bda, dev->bda, ESP_BD_ADDR_LEN) == 0) {
+            return i;
+        }
+    }
+    if (s_dev_count >= BT_MAX_DEVICES) {
+        return -1;
+    }
+    s_devs[s_dev_count] = *dev;
+    return s_dev_count++;
+}
+
+/* Ten thiet bi dang ket noi A2DP (tra theo BDA trong danh sach quet duoc).
+ * "" neu chua ket noi hoac khong tim thay trong cache. */
+const char *bt_a2dp_peer_name(void)
+{
+    if (s_state != BT_A2DP_STATE_CONNECTED && s_state != BT_A2DP_STATE_STREAMING) {
+        return "";
+    }
+    static const esp_bd_addr_t zero_bda = {0};
+    if (memcmp(s_peer_bda, zero_bda, ESP_BD_ADDR_LEN) == 0) {
+        return "";
+    }
+    for (int i = 0; i < s_dev_count; i++) {
+        if (memcmp(s_devs[i].bda, s_peer_bda, ESP_BD_ADDR_LEN) == 0) {
+            return s_devs[i].name;
+        }
+    }
+    return "";
+}
+
+bool bt_a2dp_is_connected_to(int index)
+{
+    const bt_dev_t *device = bt_a2dp_device(index);
+    return device != NULL && bt_a2dp_is_connected() &&
+           memcmp(device->bda, s_peer_bda, ESP_BD_ADDR_LEN) == 0;
 }
 
 bool bt_a2dp_device_is_audio(int index)
@@ -955,6 +1181,15 @@ bool bt_a2dp_is_connected(void)
 bool bt_a2dp_is_streaming(void)
 {
     return s_state == BT_A2DP_STATE_STREAMING;
+}
+
+bool bt_a2dp_data_callback_idle(void)
+{
+    bool idle;
+    portENTER_CRITICAL(&s_feed_cb_mux);
+    idle = s_feed_cb_active == 0;
+    portEXIT_CRITICAL(&s_feed_cb_mux);
+    return idle;
 }
 
 int bt_a2dp_link_rssi(void)

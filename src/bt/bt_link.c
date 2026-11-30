@@ -24,8 +24,11 @@
 #include "bt_link.h"
 
 #define TAG                 "WROOM_LINK"
-#define CMD_QUEUE_LEN       4
-#define TX_QUEUE_LEN        6
+#define CMD_QUEUE_LEN       8   /* connect chiem bt_link_task ~45s; web co the goi tiep */
+/* 8 thay vi 16: moi phan tu ~200 B nam trong DRAM noi bo. A2DP media can
+ * block 768 B lien tuc cho MOI frame SBC, nen bot ~1.6 KB o day truc tiep
+ * lam tang co hoi malloc(768) thanh cong khi heap cang. */
+#define TX_QUEUE_LEN        8
 #define WIFI_CONNECTED_BIT  BIT0
 
 typedef struct {
@@ -36,6 +39,7 @@ typedef struct {
 
 typedef struct {
     uint8_t seq;
+    uint8_t code;    /* bt_link_status_code_t */
     char text[BT_LINK_TEXT_LEN];
 } link_tx_t;
 
@@ -51,6 +55,7 @@ static EventGroupHandle_t s_wifi_events;
 static bt_link_command_cb_t s_command_cb;
 static volatile bool s_ready;
 static volatile bool s_connected;
+static volatile bool s_local_audio_test;
 static bool s_tx_paused;
 static volatile bool s_connect_cancel;
 static TaskHandle_t s_wifi_retry_task;
@@ -144,15 +149,24 @@ static bool send_all(int socket, const void *data, size_t len)
     return true;
 }
 
-static bool send_packet(int socket, uint8_t type, uint8_t seq, const char *text)
+/* STATUS payload (protocol v3): [0]=code, [1..]=NUL-terminated text.
+ * Tra ve so byte payload. */
+static uint16_t fill_status(bt_link_packet_t *pkt, uint8_t code, const char *text)
+{
+    pkt->data.text[0] = (char)code;
+    copy_text(pkt->data.text + 1, sizeof(pkt->data.text) - 1, text);
+    return (uint16_t)(1 + strlen(pkt->data.text + 1) + 1);
+}
+
+static bool send_status_blocking(int socket, uint8_t seq, uint8_t code,
+                                 const char *text)
 {
     bt_link_packet_t pkt = {0};
     pkt.magic = BT_LINK_MAGIC;
     pkt.version = BT_LINK_VERSION;
-    pkt.type = type;
+    pkt.type = BT_LINK_MSG_STATUS;
     pkt.seq = seq;
-    copy_text(pkt.data.text, sizeof(pkt.data.text), text);
-    pkt.length = (uint16_t)(strlen(pkt.data.text) + 1);
+    pkt.length = fill_status(&pkt, code, text);
     return send_all(socket, &pkt, sizeof(pkt));
 }
 
@@ -163,15 +177,15 @@ static bool send_packet(int socket, uint8_t type, uint8_t seq, const char *text)
  * tung khi duoc coi la TCP chet -> dong socket -> S3 thay RST -> reconnect
  * lien tuc; (3) partial send lam lech framing fixed-record -> S3 huy
  * packet mai mai. Chi recv()==0/error hoac WiFi rot moi la chet that. */
-static bool send_packet_nb(int socket, uint8_t type, uint8_t seq, const char *text)
+static bool send_status_nb(int socket, uint8_t seq, uint8_t code,
+                           const char *text)
 {
     bt_link_packet_t pkt = {0};
     pkt.magic = BT_LINK_MAGIC;
     pkt.version = BT_LINK_VERSION;
-    pkt.type = type;
+    pkt.type = BT_LINK_MSG_STATUS;
     pkt.seq = seq;
-    copy_text(pkt.data.text, sizeof(pkt.data.text), text);
-    pkt.length = (uint16_t)(strlen(pkt.data.text) + 1);
+    pkt.length = fill_status(&pkt, code, text);
     const int ret = send(socket, &pkt, sizeof(pkt), MSG_DONTWAIT);
     if (ret == (int)sizeof(pkt)) {
         return true;
@@ -281,10 +295,11 @@ static void report_opus_status(void)
     opus_stream_get_stats(&st);
     char line[BT_LINK_TEXT_LEN];
     snprintf(line, sizeof(line),
-             "opus: %d Hz %d kenh, %lu goi, %lu loi, PCM dinh %d, clip %lu, "
-             "ring %u/%u B, feed %lu/%lu/%lu, a2dp %s",
+             "opus: %d Hz %d kenh, %lu goi, %lu loi, %lu ringday, %lu mat/%lu plc, "
+             "dinh %d, clip %lu, ring %u/%u B, feed %lu/%lu/%lu, a2dp %s",
              st.rate, st.channels, (unsigned long)st.packets,
-             (unsigned long)st.failures, st.peak,
+             (unsigned long)st.failures, (unsigned long)st.ring_full,
+             (unsigned long)st.lost, (unsigned long)st.plc, st.peak,
              (unsigned long)st.clipped, (unsigned)st.ring_used,
              (unsigned)st.ring_total,
              (unsigned long)bt_a2dp_feed_calls(),
@@ -292,14 +307,153 @@ static void report_opus_status(void)
              (unsigned long)bt_a2dp_feed_bytes(),
              bt_a2dp_state_str());
     ESP_LOGI(TAG, "%s", line);
-    bt_link_broadcast_status(line);
+    bt_link_broadcast_status_code(BT_LINK_STATUS_OPUS_STATS, line);
+
+    /* --- Chan doan heap ---------------------------------------------------
+     * BT media cap 1 buffer 768 B (BTC_MEDIA_AA_BUF_SIZE, da patch tu 4112
+     * qua 1040 xuong 768) LIEN TUC cho moi goi SBC. Khi khong con block lien
+     * tuc 768 B, stack in "ERROR btc_media_aa_prep_sbc_2_send no buffer TxCnt
+     * 0" + "malloc failed size=768" va A2DP chet du heap tong co the van con.
+     * In free / block lon nhat / min de phan biet THIEU RAM (ca 3 deu nho)
+     * voi PHAN MANH (free lon nhung block nho).
+     * 60 s/lan khi binh thuong; khi block < 2 KB thi in moi lan
+     * report_opus_status() (10 s) - dung luc dang loi. */
+    const uint32_t free_heap = esp_get_free_heap_size();
+    const uint32_t block = heap_caps_get_largest_free_block(
+        MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+    const uint32_t min_heap = esp_get_minimum_free_heap_size();
+    static int64_t s_heap_log_us;
+    static int s_heap_dumps;
+    const int64_t heap_now = esp_timer_get_time();
+    const bool tight = block < (2 * 1024);
+    if (tight || heap_now - s_heap_log_us >= 60LL * 1000 * 1000) {
+        s_heap_log_us = heap_now;
+        char heap_line[BT_LINK_TEXT_LEN];
+        snprintf(heap_line, sizeof(heap_line),
+                 "heap: free %u B, block lon nhat %u B, min %u B%s",
+                 (unsigned)free_heap, (unsigned)block, (unsigned)min_heap,
+                 tight ? " (THIEU block 768 B cho SBC)" : "");
+        if (tight) {
+            ESP_LOGW(TAG, "%s", heap_line);
+            bt_link_broadcast_status_code(BT_LINK_STATUS_OPUS_STATS, heap_line);
+        } else {
+            ESP_LOGI(TAG, "%s", heap_line);
+        }
+        /* Histogram cac block trong (chi khi thieu, toi da 3 lan): cho biet
+         * bao nhieu block 768 B con lai va ai dang giu RAM. */
+        if (tight && s_heap_dumps < 3) {
+            ++s_heap_dumps;
+            heap_caps_print_heap_info(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        }
+    }
 }
 
-/* Stream tu S3: chi con che do Opus (S3 decode MP3 -> PCM -> Opus encode,
- * hoac forward Opus voice tu server). OPUS_DATA di TCP nen nho va on dinh;
- * WROOM decode -> resample 44.1k stereo -> ring -> A2DP. */
+/* --- Giai phong A2DP khi BT media het buffer SBC -------------------------
+ * Khi heap khong con block du cho buffer SBC (BTC_MEDIA_AA_BUF_SIZE = 768 B
+ * sau patch IDF), btc_media_aa_prep_sbc_2_send that bai moi 30 ms va KHONG
+ * con goi SBC nao duoc gui: state van la STREAMING, ring PCM day dan, nhung
+ * data callback khong duoc goi -> am thanh chet han cho toi khi nguoi dung
+ * ngat/ket noi lai.
+ * Phat hien: dang stream + A2DP bao STREAMING nhung bt_a2dp_feed_bytes()
+ * KHONG tang trong 4 s va ring PCM con >= 50%. Khi do suspend A2DP: stack
+ * flush TxAaQ (toi da 12 x 768 B ~ 9 KB sau patch IDF) -> tra RAM lai cho
+ * heap, roi bat lai stream sau 1.5 s. Neu van thieu RAM thi lap lai moi
+ * ~4 s (khong spam hon muc loi cua IDF, nhung co co hoi hoi phuc thay vi
+ * chet vinh vien).
+ *
+ * Them duong hoi phuc theo AP LUC HEAP: khi link Bluetooth nghen (WiFi cung
+ * radio), TxAaQ van phinh ra va an het block SBC - luc do feed_bytes van
+ * tang (moi frame van duoc "doc" tu ring) nen phep thu 4 s o tren KHONG bao
+ * gio kich hoat, du stack da bat dau in "malloc failed size=768". Vi vay
+ * theo doi block lon nhat: block < 1536 B (2x buffer 768, tuc la sap khong
+ * con du cho 1-2 buffer) lien tuc >= 500 ms thi chu dong suspend de xa TxAaQ
+ * truoc khi malloc that bai hang loat.  Nguong cu (1100 B / 2 s) chi bat
+ * duoc khi block da tut xuong 1024 B va da muon ~9 s sau khi storm bat dau. */
+#define A2DP_MIN_SBC_BLOCK_BYTES 1536
+#define A2DP_HEAP_LOW_HOLD_US    (500LL * 1000)
+static uint32_t s_stall_feed_bytes;
+static int64_t  s_stall_since_us;
+static int64_t  s_restream_at_us;
+static int64_t  s_heap_low_since_us;
+
+static void check_a2dp_stall(int64_t now)
+{
+    if (s_restream_at_us != 0) {
+        if (now >= s_restream_at_us) {
+            s_restream_at_us = 0;
+            s_stall_since_us = now;
+            s_heap_low_since_us = 0;
+            s_stall_feed_bytes = bt_a2dp_feed_bytes();
+            bt_a2dp_resume();
+            ESP_LOGW(TAG, "A2DP bi ket vi thieu buffer SBC -> da bat lai stream");
+        }
+        return;
+    }
+    if (!opus_stream_is_active() || !bt_a2dp_is_streaming() ||
+        bt_a2dp_is_suspended()) {
+        s_stall_feed_bytes = bt_a2dp_feed_bytes();
+        s_stall_since_us = now;
+        s_heap_low_since_us = 0;
+        return;
+    }
+
+    /* Ap luc heap: block < 1536 B nghia la buffer SBC 768 B sap/da that bai. */
+    const uint32_t sbc_block = heap_caps_get_largest_free_block(
+        MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+    if (sbc_block < A2DP_MIN_SBC_BLOCK_BYTES) {
+        if (s_heap_low_since_us == 0) {
+            s_heap_low_since_us = now;
+        } else if (now - s_heap_low_since_us >= A2DP_HEAP_LOW_HOLD_US) {
+            ESP_LOGW(TAG,
+                     "Heap thieu block 1536 B %d ms (block %u, free %u) -> suspend de xa TxAaQ",
+                     500, (unsigned)sbc_block,
+                     (unsigned)esp_get_free_heap_size());
+            bt_a2dp_suspend();
+            s_restream_at_us = now + 1500LL * 1000;
+            s_heap_low_since_us = 0;
+            return;
+        }
+    } else {
+        s_heap_low_since_us = 0;
+    }
+
+    const uint32_t bytes = bt_a2dp_feed_bytes();
+    if (bytes != s_stall_feed_bytes) {
+        s_stall_feed_bytes = bytes;
+        s_stall_since_us = now;
+        return;
+    }
+    if (now - s_stall_since_us < 4LL * 1000 * 1000) {
+        return;
+    }
+    /* 4 s khong lay duoc byte PCM nao. Chi coi la loi khi ring con du lieu:
+     * ring rong la im lang binh thuong (chua co goi / dang pause). */
+    opus_stream_stats_t st;
+    opus_stream_get_stats(&st);
+    if (st.ring_total == 0 || st.ring_used * 2 < st.ring_total) {
+        s_stall_since_us = now;
+        return;
+    }
+    ESP_LOGW(TAG,
+             "A2DP khong doc PCM 4 s (ring %u/%u, heap %u, block %u) -> suspend de giai phong buffer SBC",
+             (unsigned)st.ring_used, (unsigned)st.ring_total,
+             (unsigned)esp_get_free_heap_size(),
+             (unsigned)heap_caps_get_largest_free_block(
+                 MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL));
+    bt_a2dp_suspend();
+    s_restream_at_us = now + 1500LL * 1000;
+}
+
+/* Stream tu S3: chi con che do Opus (S3 encode mic/music -> Opus, hoac
+ * forward Opus voice tu server). OPUS_DATA di UDP (:3334) khi S3 biet IP
+ * WROOM (datagram nho, khong window/retransmit), fallback TCP cung port
+ * 3333. WROOM decode -> resample 44.1k stereo -> ring -> A2DP. */
 static void handle_stream_packet(const bt_link_packet_t *pkt)
 {
+    if (s_local_audio_test) {
+        return;
+    }
+
     switch (pkt->type) {
     case BT_LINK_MSG_OPUS_START: {
         /* payload: [0]=channels, [1..2]=sample_rate (LE). Mac dinh 2ch/48k. */
@@ -321,7 +475,8 @@ static void handle_stream_packet(const bt_link_packet_t *pkt)
                      (unsigned)esp_get_free_heap_size(),
                      (unsigned)heap_caps_get_largest_free_block(
                          MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL));
-            bt_link_broadcast_status(fail_line);
+            bt_link_broadcast_status_code(BT_LINK_STATUS_OPUS_START_FAILED,
+                                          fail_line);
         } else {
             bt_a2dp_reset_feed_stats();
             bt_a2dp_resume();
@@ -331,7 +486,8 @@ static void handle_stream_packet(const bt_link_packet_t *pkt)
             if (bt_a2dp_is_streaming()) {
                 /* A2DP da stream san: bao S3 bom OPUS_DATA ngay, khong can
                  * cho START ack (se mat ~2 s audio dau bai). */
-                bt_link_broadcast_status("opus:a2dp-ready");
+                bt_link_broadcast_status_code(BT_LINK_STATUS_OPUS_A2DP_READY,
+                                              "opus:a2dp-ready");
             }
         }
         break;
@@ -420,18 +576,24 @@ static void bt_link_network_task(void *arg)
         s_connected = true;
         ESP_LOGI(TAG, "TCP link toi S3 da ket noi (heap %u)",
                  (unsigned)esp_get_free_heap_size());
-        send_packet(socket_fd, BT_LINK_MSG_STATUS, 0, "link:connected");
+        send_status_blocking(socket_fd, 0, BT_LINK_STATUS_LINK_CONNECTED,
+                             "link:connected");
         /* Bao ngay trang thai A2DP hien tai: neu S3 vua reboot trong luc
          * BT van song, no khong co flag nao va se bao sai precondition. */
-        bt_link_broadcast_status(bt_a2dp_is_connected()
-                                     ? "a2dp: da ket noi"
-                                     : "a2dp: da ngat ket noi");
+        if (bt_a2dp_is_connected()) {
+            bt_link_broadcast_status_code(BT_LINK_STATUS_A2DP_CONNECTED,
+                                          "a2dp: da ket noi");
+        } else {
+            bt_link_broadcast_status_code(BT_LINK_STATUS_A2DP_DISCONNECTED,
+                                          "a2dp: da ngat ket noi");
+        }
 
         bt_link_packet_t incoming = {0};
         size_t received = 0;
         int64_t last_heartbeat_us = esp_timer_get_time();
         int64_t last_opus_status_us = last_heartbeat_us;
         int64_t last_opus_fix_us = last_heartbeat_us;
+        int64_t last_stream_active_us = last_heartbeat_us;
         const char *drop_cause = "wifi down";
         bool connection_ok = true;
         while (connection_ok &&
@@ -441,8 +603,8 @@ static void bt_link_network_task(void *arg)
             if (!s_tx_paused && xQueueReceive(s_tx_queue, &outgoing, 0) == pdTRUE) {
                 /* Status la du lieu phu: gui non-blocking, fail/EAGAIN chi
                  * mat goi nay (status sau se bao lai), KHONG dong link. */
-                (void)send_packet_nb(socket_fd, BT_LINK_MSG_STATUS,
-                                     outgoing.seq, outgoing.text);
+                (void)send_status_nb(socket_fd, outgoing.seq, outgoing.code,
+                                     outgoing.text);
             }
             xSemaphoreGive(s_tx_mutex);
 
@@ -509,15 +671,57 @@ static void bt_link_network_task(void *arg)
 
             /* UDP OPUS_DATA: datagram nguyen tu (khong framing/window/
              * retransmit) -> audio real-time khong bi TCP stall tren radio
-             * chung WiFi+BT. Poll non-blocking moi vong lap (loop chay
-             * nhanh, ~sub-ms khi idle). Chi decode khi OPUS_START (TCP)
+             * chung WiFi+BT. Drain TOAN BO datagram dang cho moi vong lap:
+             * truoc day chi doc 1 goi/vong ma vong lap block recv() TCP toi
+             * 20ms -> tran ~50 goi/s, dung bang nhip phat Opus 50 goi/s ->
+             * burst la tran socket buffer -> mat frame -> audio giat.
+             * Gio doc lien tuc toi da 32 goi: burst catch-up + nhip thuong
+             * deu gom trong 1 vong lap. Chi decode khi OPUS_START (TCP)
              * da mo decoder - opus_stream_write tu loai khi chua active. */
             if (s_udp_fd >= 0) {
-                uint8_t ubuf[BT_LINK_PCM_CHUNK_LEN + 8];
-                const int ulen = recvfrom(s_udp_fd, ubuf, sizeof(ubuf),
-                                          MSG_DONTWAIT, NULL, NULL);
-                if (ulen > 0) {
-                    opus_stream_write(ubuf, (size_t)ulen);
+                uint8_t ubuf[BT_LINK_UDP_MAX_LEN];
+                /* Chi nhan OPUS_DATA tu chinh S3 (IP SoftAP co dinh):
+                 * datagram la khong co ket noi, goi la tu node khac tren
+                 * AP se lam decoder nhan rac. */
+                const uint32_t s3_ip = inet_addr(BT_LINK_AP_IP);
+                for (int drained = 0; drained < 32; ++drained) {
+                    struct sockaddr_in from = {0};
+                    socklen_t from_len = sizeof(from);
+                    const int ulen = recvfrom(s_udp_fd, ubuf, sizeof(ubuf),
+                                              MSG_DONTWAIT,
+                                              (struct sockaddr *)&from,
+                                              &from_len);
+                    if (ulen <= 0) {
+                        break;  /* het goi hoac EAGAIN */
+                    }
+                    if ((size_t)ulen > BT_LINK_UDP_MAX_LEN ||
+                        (size_t)ulen <= BT_LINK_UDP_SEQ_LEN) {
+                        /* Khong the la [seq u16][>=1 byte Opus]. */
+                        static int s_udp_oversize = 0;
+                        if ((++s_udp_oversize % 50) == 1) {
+                            ESP_LOGW(TAG, "UDP %d byte khong hop le (can %d..%d) - bo qua",
+                                     ulen, BT_LINK_UDP_SEQ_LEN + 1,
+                                     BT_LINK_UDP_MAX_LEN);
+                        }
+                        continue;
+                    }
+                    if (from.sin_addr.s_addr != s3_ip) {
+                        static int s_udp_foreign = 0;
+                        if ((++s_udp_foreign % 50) == 1) {
+                            ESP_LOGW(TAG, "UDP tu %s (khong phai S3) - bo qua",
+                                     inet_ntoa(from.sin_addr));
+                        }
+                        continue;
+                    }
+                    if (s_local_audio_test) {
+                        continue;
+                    }
+                    /* [0..1]=seq LE, [2..]=Opus frame. */
+                    const uint16_t seq =
+                        (uint16_t)ubuf[0] | ((uint16_t)ubuf[1] << 8);
+                    opus_stream_write_udp(
+                        seq, ubuf + BT_LINK_UDP_SEQ_LEN,
+                        (size_t)ulen - BT_LINK_UDP_SEQ_LEN);
                 }
             }
 
@@ -525,12 +729,17 @@ static void bt_link_network_task(void *arg)
             if (now - last_heartbeat_us >= 5 * 1000 * 1000) {
                 /* Heartbeat cung la status phu: drop khi nghen, khong kill
                  * link. Link that su chet se lo qua recv()==0/err ngay. */
-                (void)send_packet_nb(socket_fd, BT_LINK_MSG_STATUS, 0,
+                (void)send_status_nb(socket_fd, 0, BT_LINK_STATUS_LINK_CONNECTED,
                                      "link:connected");
                 last_heartbeat_us = now;
             }
 
+            /* A2DP chet vi het buffer SBC (malloc 768 fail) khong tu hoi:
+             * phat hien + suspend/resume de giai phong TxAaQ. */
+            check_a2dp_stall(now);
+
             if (opus_stream_is_active()) {
+                last_stream_active_us = now;
                 /* A2DP da ket noi nhung khong o STREAMING: ACK co the bi mat
                  * -> loa im lang du PCM van chay. Ep bat lai 1 lan/giay.
                  * Bo qua khi nguoi dung dang pause (s_suspended). */
@@ -542,13 +751,33 @@ static void bt_link_network_task(void *arg)
                         ESP_LOGW(TAG, "A2DP chua stream -> yeu cau bat lai");
                     }
                 }
-                if (now - last_opus_status_us >= 2 * 1000 * 1000) {
+                /* Stats chi tiet: 10s/lan la du de bat underrun ma khong
+                 * spam web chat S3 (truoc 2s -> ~30 dong/phut). START/END/
+                 * fail van bao ngay qua report_opus_status() rieng. */
+                if (now - last_opus_status_us >= 10 * 1000 * 1000) {
                     last_opus_status_us = now;
                     report_opus_status();
                 }
             } else {
                 last_opus_status_us = now;
                 last_opus_fix_us = now;
+                if (s_local_audio_test) {
+                    /* MP3 local khong tao Opus packet; khong de idle timer
+                     * suspend A2DP giua luc test. Bat dau lai idle window
+                     * sau khi test ket thuc. */
+                    last_stream_active_us = now;
+                }
+                /* Het stream (OPUS_END/PCM_STOP) nhung A2DP van STREAMING
+                 * nghia la loa dang phat im lang. Giu 10 s de nhac/TTS ke
+                 * tiep resume tuc thi (khong mat 0.5-2 s bat lai stream),
+                 * qua 10 s thi suspend de loa khong "phat im lang" mai
+                 * (hao pin + giu RF). */
+                if (!s_local_audio_test && bt_a2dp_is_streaming() &&
+                    !bt_a2dp_is_suspended() &&
+                    now - last_stream_active_us >= 10 * 1000 * 1000) {
+                    ESP_LOGI(TAG, "Idle 10 s sau stream -> suspend A2DP");
+                    bt_a2dp_suspend();
+                }
             }
         }
 
@@ -583,9 +812,11 @@ static void bt_link_task(void *arg)
         }
         ESP_LOGI(TAG, "Lenh tu S3: %s", cmd.text);
         if (s_command_cb != NULL) {
-            bt_link_send_status(no_mac, cmd.seq, "link:busy");
+            bt_link_send_status_code(no_mac, cmd.seq, BT_LINK_STATUS_LINK_BUSY,
+                                     "link:busy");
             s_command_cb(cmd.text, no_mac, cmd.seq);
-            bt_link_send_status(no_mac, cmd.seq, "link:idle");
+            bt_link_send_status_code(no_mac, cmd.seq, BT_LINK_STATUS_LINK_IDLE,
+                                     "link:idle");
         }
     }
 }
@@ -754,25 +985,49 @@ void bt_link_set_command_handler(bt_link_command_cb_t cb)
     s_command_cb = cb;
 }
 
-esp_err_t bt_link_send_status(const uint8_t dest[6], uint8_t seq, const char *text)
+esp_err_t bt_link_send_status_code(const uint8_t dest[6], uint8_t seq,
+                                   uint8_t code, const char *text)
 {
     (void)dest;
-    if (!s_ready || s_tx_queue == NULL || text == NULL) {
+    if (!s_ready || s_tx_queue == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
     link_tx_t packet = {0};
     packet.seq = seq;
+    packet.code = code;
     copy_text(packet.text, sizeof(packet.text), text);
-    if (xQueueSend(s_tx_queue, &packet, 0) != pdTRUE) {
-        ESP_LOGW(TAG, "TCP status queue full, drop: %s", packet.text);
+    /* Status "quyet dinh" (S3 dung de chuyen trang thai, vd OPUS_A2DP_READY
+     * de bat dau bom OPUS_DATA) khong duoc mat: cho toi da 20 ms de link task
+     * kip lay mot slot. INFO/OPUS_STATS thi bo ngay - chung lap lai lien tuc
+     * va con duoc goi tu A2DP data callback (khong duoc phep block). */
+    TickType_t wait = (code == BT_LINK_STATUS_INFO ||
+                       code == BT_LINK_STATUS_OPUS_STATS)
+                          ? 0
+                          : pdMS_TO_TICKS(20);
+    if (xQueueSend(s_tx_queue, &packet, wait) != pdTRUE) {
+        ESP_LOGW(TAG, "TCP status queue full, drop [%u]: %s",
+                 (unsigned)code, packet.text);
         return ESP_ERR_TIMEOUT;
     }
     return ESP_OK;
 }
 
+esp_err_t bt_link_send_status(const uint8_t dest[6], uint8_t seq, const char *text)
+{
+    /* Free-form reply to a command: decisions use COMMAND_DONE, the text is
+     * only for the console. */
+    return bt_link_send_status_code(dest, seq, BT_LINK_STATUS_COMMAND_DONE,
+                                    text);
+}
+
+esp_err_t bt_link_broadcast_status_code(uint8_t code, const char *text)
+{
+    return bt_link_send_status_code(NULL, 0, code, text);
+}
+
 esp_err_t bt_link_broadcast_status(const char *text)
 {
-    return bt_link_send_status(NULL, 0, text);
+    return bt_link_broadcast_status_code(BT_LINK_STATUS_INFO, text);
 }
 
 void bt_link_pause_tx(void)
@@ -793,6 +1048,11 @@ void bt_link_resume_tx(void)
     xSemaphoreTake(s_tx_mutex, portMAX_DELAY);
     s_tx_paused = false;
     xSemaphoreGive(s_tx_mutex);
+}
+
+void bt_link_set_local_audio_test(bool enabled)
+{
+    s_local_audio_test = enabled;
 }
 
 bool bt_link_take_connect_cancel(void)

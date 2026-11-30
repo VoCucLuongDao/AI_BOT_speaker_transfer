@@ -7,10 +7,8 @@
 /* ================================================================== */
 
 /* --- Wi-Fi: WROOM la STA client, join SoftAP do ESP32-S3 phat --- */
-#define AI_BOT_AP_SSID       "AI_BOT"        /* AP_NAME  (SoftAP tren S3) */
-#define AI_BOT_AP_PASSWORD   "123456789"     /* AP_PASSWORD              */
-#define BT_LINK_TCP_PORT     3333            /* TCP control + Opus stream */
-#define BT_LINK_AP_IP        "192.168.4.1"   /* IP cua S3 tren SoftAP    */
+/* SSID/password/IP/port nam trong shared/bt_link_protocol.h (canonical,
+ * generate ra src/bt/bt_link_protocol.h) - KHONG khai bao lai o day. */
 
 /* --- Bluetooth: ten thiet bi A2DP source --- */
 #define BT_SPEAKER_NAME      "ESP32_BT_Speaker"
