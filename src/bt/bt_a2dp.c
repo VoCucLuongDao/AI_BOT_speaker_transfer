@@ -39,7 +39,11 @@
 /* Am luong (AVRCP absolute volume 0-127) luu NVS theo % 0-100. */
 #define VOLUME_NVS_NAMESPACE   "bt_settings"
 #define VOLUME_NVS_KEY         "volume"
-#define VOLUME_DEFAULT_PCT     70
+#define VOLUME_DEFAULT_PCT     100
+/* He so khuech dai am luong ra loa (phan tram). 200 = +6 dB. Nhieu loa bo
+ * qua AVRCP absolute volume va TTS tu server thuong nho hon full-scale, nen
+ * boost + peak limiter (trong a2d_data_cb) lam to ro ma khong bi clip cung. */
+#define A2DP_OUTPUT_BOOST_PCT  200
 
 /* Page timeout 0x4000 * 0.625 ms = 10.24 s (mac dinh 0x2000 = 5.12 s).
  * Nhieu loa Bluetooth tra loi page cham, tang len de giam loi 0x04. */
@@ -63,6 +67,7 @@ static esp_bd_addr_t s_peer_bda;
 static volatile bt_a2dp_state_t s_state = BT_A2DP_STATE_IDLE;
 static volatile int s_link_rssi = 127;  /* RSSI link A2DP (dBm); 127 = chua biet */
 static volatile bool s_start_pending;
+static volatile int64_t s_start_pending_us;  /* luc dat s_start_pending */
 static volatile bool s_suspended;      /* pause: khong tu bat lai stream */
 static TimerHandle_t s_retry_timer;
 static TimerHandle_t s_reconnect_timer;
@@ -74,6 +79,14 @@ static volatile int64_t s_reconnect_deadline_us;
  * peer cu lien tuc, toi da 300s ke tu lan mat dau tien. Het gio thi dung,
  * cho lenh 'connect' tu S3/user. */
 #define A2DP_RECONNECT_WINDOW_US  (300LL * 1000 * 1000)
+/* Danh dau "dang cho ACK START" kem moc thoi gian: bt_a2dp_force_stream()
+ * dung moc nay de khong gui CHECK_SRC_RDY/START lan nua khi ACK con dang
+ * tren duong (START trung -> sink ABORT stream va co the ngat ket noi). */
+static inline void mark_start_pending(void)
+{
+    s_start_pending = true;
+    s_start_pending_us = esp_timer_get_time();
+}
 static volatile bool s_avrcp_connected;
 static uint8_t s_avrcp_tl;             /* transaction label 0-15, xoay vong */
 static uint8_t s_volume_pct = VOLUME_DEFAULT_PCT;
@@ -381,14 +394,38 @@ static int32_t a2d_data_cb(uint8_t *buf, int32_t len)
     if (n < len) {
         memset(buf + n, 0, (size_t)(len - n));   /* underrun -> im lang */
     }
-    /* Volume phan mem: nhieu loa bo qua AVRCP (absolute ACK gia, passthrough
-     * rsp=9) nen giam bien do PCM int16 stereo truc tiep. Ap dung cho ca
-     * MP3 local lan Opus stream. */
-    if (s_volume_pct < 100 && len >= 2) {
-        int32_t gain = ((int32_t)s_volume_pct * 256) / 100;   /* Q8: 100% -> 256 */
+    /* Volume phan mem + boost: nhieu loa bo qua AVRCP (absolute ACK gia,
+     * passthrough rsp=9) nen ap gain truc tiep tren PCM int16 stereo. Ap
+     * dung cho ca MP3 local lan Opus stream.
+     *
+     * `A2DP_OUTPUT_BOOST_PCT` (200 = +6 dB) nang am luong tong the: volume
+     * 50% -> gain 1.0x (truoc day 0.5x), 100% -> 2.0x. De tranh meo do clip
+     * cung, sau khi nhan gain ta tim dinh ca block roi ha he so xuong vua du
+     * (peak limiter) - khong doi hinh dang song, chi la mot he so tuyen tinh
+     * cho ca block vai ms nen khong nghe thay pumping ro ret. */
+    if (len >= 2) {
         int16_t *s = (int16_t *)buf;
-        for (int32_t i = 0; i < len / 2; i++) {
-            s[i] = (int16_t)((s[i] * gain) >> 8);
+        const int32_t n = len / 2;
+        int32_t gain_q8 = ((int32_t)s_volume_pct * 256 * A2DP_OUTPUT_BOOST_PCT)
+                          / (100 * 100);
+        if (gain_q8 != 256) {
+            int32_t peak = 0;
+            for (int32_t i = 0; i < n; i++) {
+                int32_t v = ((int32_t)s[i] * gain_q8) >> 8;
+                if (v < 0) v = -v;
+                if (v > peak) peak = v;
+            }
+            int32_t scale_q8 = 256;
+            if (peak > 32767) {
+                scale_q8 = (int32_t)(((int64_t)32767 << 8) / peak);
+            }
+            for (int32_t i = 0; i < n; i++) {
+                int32_t v = ((int32_t)s[i] * gain_q8) >> 8;
+                v = (v * scale_q8) >> 8;
+                if (v > 32767) v = 32767;
+                else if (v < -32768) v = -32768;
+                s[i] = (int16_t)v;
+            }
         }
     }
     s_feed_calls++;
@@ -404,10 +441,11 @@ static int32_t a2d_data_cb(uint8_t *buf, int32_t len)
             bt_link_broadcast_status("a2dp: data cb doc ring RONG (underrun)");
         }
     }
-    if ((s_feed_calls % 500) == 0) {
-        /* Doc RSSI link ~7s/lan (500 feed call ~1.4s) de danh gia chat luong RF. */
-        if ((s_feed_calls % 2500) == 0 &&
-            (s_state == BT_A2DP_STATE_CONNECTED || s_state == BT_A2DP_STATE_STREAMING)) {
+    if ((s_feed_calls % 2500) == 0) {
+        /* Doc RSSI link ~7s/lan va in stats cung nhip. Sau khi chuyen sang
+         * giu A2DP STREAMING lien tuc (im lang) thi 500 lan ~1.4 s la qua
+         * day; 2500 lan ~7 s van du de bat underrun/no buffer. */
+        if (s_state == BT_A2DP_STATE_CONNECTED || s_state == BT_A2DP_STATE_STREAMING) {
             esp_bt_gap_read_rssi_delta(s_peer_bda);
         }
         /* heap/block: neu block < 768 thi Bluedroid khong cap duoc buffer SBC
@@ -445,7 +483,7 @@ static void a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
                      (unsigned)param->conn_stat.audio_mtu,
                      s_suspended ? " - dang pause" : ", cho chon bai...");
             if (!s_suspended) {
-                s_start_pending = true;
+                mark_start_pending();
                 esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);
             }
             {
@@ -490,17 +528,37 @@ static void a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
                 ESP_LOGW(TAG, "Ket noi A2DP that bai (reason=%d)",
                          (int)param->conn_stat.disc_rsn);
             } else if (s_state == BT_A2DP_STATE_CONNECTED || s_state == BT_A2DP_STATE_STREAMING) {
+                const int prev_state = (int)s_state;
+                const int prev_rssi = (int)s_link_rssi;
                 s_state = BT_A2DP_STATE_IDLE;
                 s_link_rssi = 127;
-                char line[64];
-                snprintf(line, sizeof(line), "a2dp: disconnected reason=%d",
-                         (int)param->conn_stat.disc_rsn);
+                /* Dong broadcast phai du de S3/web biet AI ngat: reason=1 la
+                 * mat tin hieu (ACL supervision timeout) chu khong phai lenh
+                 * local; susp cho biet luc rot stream dang chay hay dang
+                 * suspend; heap/blk/rssi loai tru nghen RF va het buffer. */
+                char line[BT_LINK_TEXT_LEN];
+                snprintf(line, sizeof(line),
+                         "a2dp: disconnected reason=%d st=%d man=%d susp=%d "
+                         "rssi=%d heap=%u blk=%u",
+                         (int)param->conn_stat.disc_rsn, prev_state,
+                         (int)s_manual_disconnect, (int)s_suspended,
+                         prev_rssi,
+                         (unsigned)esp_get_free_heap_size(),
+                         (unsigned)heap_caps_get_largest_free_block(
+                             MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL));
                 bt_link_broadcast_status_code(
                     BT_LINK_STATUS_A2DP_DISCONNECTED, line);
                 const bool abnormal =
                     param->conn_stat.disc_rsn == ESP_A2D_DISC_RSN_ABNORMAL;
-                ESP_LOGW(TAG, "Da ngat ket noi A2DP (%s)",
-                         abnormal ? "mat tin hieu" : "binh thuong");
+                ESP_LOGW(TAG,
+                         "Da ngat ket noi A2DP (%s): reason=%d, state truoc=%d, "
+                         "manual=%d, suspended=%d, heap=%u block=%u",
+                         abnormal ? "mat tin hieu" : "binh thuong",
+                         (int)param->conn_stat.disc_rsn, prev_state,
+                         (int)s_manual_disconnect, (int)s_suspended,
+                         (unsigned)esp_get_free_heap_size(),
+                         (unsigned)heap_caps_get_largest_free_block(
+                             MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL));
                 /* Chi tu noi lai khi mat bat thuong (khong phai user go
                  * 'disconnect'): peer BDA con trong s_peer_bda. */
                 if (abnormal && !s_manual_disconnect) {
@@ -571,7 +629,7 @@ static void a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
                 esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND);
             } else {
                 esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_START);
-                s_start_pending = true;
+                mark_start_pending();
             }
         } else if (param->media_ctrl_stat.cmd == ESP_A2D_MEDIA_CTRL_START) {
             s_state = BT_A2DP_STATE_STREAMING;
@@ -615,7 +673,7 @@ static void retry_timer_cb(TimerHandle_t t)
 {
     (void)t;
     if (s_state == BT_A2DP_STATE_CONNECTED && !s_start_pending && !s_suspended) {
-        s_start_pending = true;
+        mark_start_pending();
         esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);
     }
 }
@@ -1046,9 +1104,17 @@ esp_err_t bt_a2dp_connect(int index)
     s_auto_reconnect = false;
     memcpy(s_peer_bda, s_devs[index].bda, ESP_BD_ADDR_LEN);
     s_state = BT_A2DP_STATE_CONNECTING;
-    /* Keep A2DP idle until a song decoder is ready; starting an empty source
-     * stream wastes scarce internal heap and can exhaust the BT stack. */
-    s_suspended = true;
+    /* Bat stream ngay sau khi ket noi xong (im lang = toan so 0) thay vi de
+     * A2DP "connected nhung suspend".
+     *  - EW90 (va nhieu loa khac) tu ngat A2DP khi ket noi xong vai giay ma
+     *    khong co stream -> "a2dp: disconnected reason=1" roi page timeout
+     *    0x104. Day dung la hien tuong "bam connect xong tat/bat mic thi loa
+     *    mat ket noi".
+     *  - Co ESP_COEX_BT_ST_A2DP_STREAMING giu coex uu tien BT, nen burst WiFi
+     *    (SSE/poll cua web UI) khong cat ACL A2DP.
+     * Truoc day stream rong bi coi la ton heap (BTC_MEDIA_AA_BUF_SIZE 4112 B);
+     * sau khi patch IDF xuong 768 B thi toi da 12 frame chi ~9 KB. */
+    s_suspended = false;
     s_start_pending = false;
     s_feed_calls = 0;
     s_feed_empty = 0;
@@ -1083,10 +1149,28 @@ void bt_a2dp_disconnect(void)
 
 void bt_a2dp_suspend(void)
 {
+    const bool was_suspended = s_suspended;
+    const bool start_pending = s_start_pending;
+    const int state = (int)s_state;
     s_suspended = true;
     s_start_pending = false;
-    if (s_state == BT_A2DP_STATE_CONNECTED || s_state == BT_A2DP_STATE_STREAMING) {
-        esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND);
+    /* CHI gui AVDTP SUSPEND khi stream da START (hoac dang cho START).
+     * Gui SUSPEND tren mot stream chua start (state CONNECTED) la loi giao
+     * thuc voi sink: ESP-IDF nhan "bad state" roi ABORT stream, mot so loa
+     * (vd EW90) ngat luon ket noi A2DP. Truoc day ham nay gui ca khi
+     * CONNECTED nen "dung test mic"/PCM_STOP co the lam loa rot ket noi. */
+    if (state == (int)BT_A2DP_STATE_STREAMING || start_pending) {
+        const esp_err_t err = esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "SUSPEND (state %d) loi: %s", state,
+                     esp_err_to_name(err));
+        } else if (!was_suspended) {
+            ESP_LOGI(TAG, "SUSPEND (state %d, pending %d)", state,
+                     (int)start_pending);
+        }
+    } else if (!was_suspended) {
+        ESP_LOGI(TAG, "Suspend co (state %d, chua stream -> khong gui AVDTP)",
+                 state);
     }
 }
 
@@ -1096,8 +1180,11 @@ void bt_a2dp_resume(void)
     if (!bt_a2dp_is_streaming()) {
         bt_a2dp_reset_feed_stats();
     }
-    if (bt_a2dp_is_connected() && !s_start_pending) {
-        s_start_pending = true;
+    /* Da STREAMING (che do giu stream + im lang) th: gui them CHECK_SRC_RDY
+     * giua luc dang stream bi mot so sink coi la "bad state" -> ABORT/ngat.
+     * OPUS_START moi cua TTS chi can stream dang chay la du. */
+    if (bt_a2dp_is_connected() && !bt_a2dp_is_streaming() && !s_start_pending) {
+        mark_start_pending();
         esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);
     }
 }
@@ -1110,8 +1197,15 @@ bool bt_a2dp_force_stream(void)
     if (!bt_a2dp_is_connected() || bt_a2dp_is_streaming()) {
         return false;
     }
+    /* ACK START binh thuong < 300 ms. Neu vua gui yeu cau bat stream < 2 s
+     * truoc thi coi nhu ACK con dang tren duong: gui them CHECK_SRC_RDY/
+     * START lan nua se lam sink ABORT stream (mot so loa ngat ket noi). */
+    if (s_start_pending &&
+        esp_timer_get_time() - s_start_pending_us < 2000LL * 1000) {
+        return false;
+    }
     s_suspended = false;
-    s_start_pending = true;
+    mark_start_pending();
     const esp_err_t ret = esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);
     if (ret != ESP_OK) {
         s_start_pending = false;

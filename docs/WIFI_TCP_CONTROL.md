@@ -91,9 +91,18 @@ cùng lệnh này và chỉ bật khi A2DP đã kết nối.
   `%lu mat/%lu plc` cạnh `ringday`.
 - `OPUS_START` payload: `[0]=channels`, `[1..2]=sample_rate` (LE). S3 dùng
   24 kHz mono cho cả voice forward, mic và nhạc/radio. `OPUS_END` báo hết
-  stream: WROOM phát nốt ring/hàng đợi; A2DP vẫn giữ STREAMING (im lặng)
-  thêm 10 giây để nhạc/TTS kế tiếp resume tức thì, sau đó tự suspend.
-  `PCM_STOP` thì dừng ngay và suspend luôn.
+  stream: WROOM phát nốt ring/hàng đợi; A2DP **vẫn giữ STREAMING** và data
+  callback đọc toàn số 0 (im lặng) — **không** tự suspend nữa.
+  `PCM_STOP` dừng decoder ngay nhưng cũng không đụng tới A2DP.
+- Vì sao giữ stream: EW90 (và nhiều loa) tự ngắt A2DP nếu kết nối xong vài
+  giây mà **không có stream** → `a2dp: disconnected reason=1` rồi page timeout
+  `0x104`; đó đúng là hiện tượng "bấm Connect xong tắt/bật mic thì loa mất kết
+  nối". Ngoài ra cờ `ESP_COEX_BT_ST_A2DP_STREAMING` chỉ được bật khi stream,
+  nên suspend làm coex về "balance" và burst Wi-Fi (SSE/poll của web UI) có
+  thể cắt ACL. `bt_a2dp_connect()` vì vậy để `s_suspended = false` → START
+  ngay sau khi CONNECTED, và `bt_a2dp_resume()` không gửi thêm
+  `CHECK_SRC_RDY` khi đã STREAMING (sink coi đó là "bad state" → ABORT).
+  Heap vẫn được bảo vệ bởi guard 1536 B và `check_a2dp_stall()`.
 - WROOM gửi `link:connected` khi kết nối và heartbeat mỗi 5 giây; báo
   `opus:a2dp-ready` khi A2DP thực sự stream, `a2dp: da ket noi` /
   `a2dp: da ngat ket noi` khi trạng thái A2DP đổi.
@@ -188,6 +197,46 @@ Lưu ý: **không tắt được cover art/GOEPC** trên IDF 5.5.0 — đặt
 (`btc_avrc.c: 'btc_rc_cb_t' has no member named 'rc_cover_art_connected'`),
 nên `sdkconfig.defaults` giữ `y`. Muốn giảm thêm heap phải xử lý ở phía khác
 (giảm ring/decoder reserve trong `audio_stream.c`, hoặc dùng board có PSRAM).
+
+### Loa ngắt kết nối A2DP sau khi dừng stream / tắt-bật mic
+
+Triệu chứng: bấm **Test mic** rồi dừng, hoặc vừa **Connect** xong rồi tắt/bật
+mic → loa báo mất kết nối Bluetooth (`a2dp: disconnected reason=1`, sau đó
+`ACL connect failed status=0x104` = page timeout).
+
+Có hai nguyên nhân, đã sửa cả hai:
+
+1. `bt_a2dp_suspend()` cũ gửi `ESP_A2D_MEDIA_CTRL_SUSPEND` cả khi A2DP mới ở
+   trạng thái CONNECTED (stream chưa START). AVDTP SUSPEND trên stream chưa
+   start là lỗi giao thức ("bad state") → ESP-IDF ABORT stream, một số loa
+   (EW90) ngắt luôn A2DP.
+2. `bt_a2dp_connect()` cũ để `s_suspended = true`: A2DP **kết nối nhưng không
+   stream** cho tới khi có TTS/nhạc. EW90 tự ngắt một A2DP "câm" sau vài giây,
+   và vì stream không chạy nên cờ `ESP_COEX_BT_ST_A2DP_STREAMING` không được
+   bật → burst Wi-Fi (SSE/poll của web UI, đúng lúc đổi trạng thái mic) có thể
+   cắt ACL.
+
+Đã sửa:
+
+- `bt_a2dp_connect()` đặt `s_suspended = false`: START ngay sau `CONNECTED`,
+  data callback đọc toàn số 0 khi không có PCM → link luôn "có stream".
+- Bỏ idle timer 10 s (không tự suspend sau `OPUS_END`/`PCM_STOP` nữa); A2DP
+  giữ `STREAMING` + im lặng. Heap vẫn được bảo vệ bởi guard 1536 B và
+  `check_a2dp_stall()`.
+- `bt_a2dp_resume()` không gửi `CHECK_SRC_RDY` khi đã `STREAMING` (START/
+  CHECK trùng cũng làm sink ABORT stream).
+- `bt_a2dp_suspend()` chỉ gửi AVDTP SUSPEND khi đang `STREAMING` hoặc có
+  START đang chờ; còn lại chỉ đặt cờ (log `Suspend co (state N, chua stream...)`).
+- `bt_a2dp_force_stream()` không gửi `CHECK_SRC_RDY/START` trùng khi ACK còn
+  đang chờ (< 2 s).
+
+Log chẩn đoán: WROOM in đầy đủ
+`Da ngat ket noi A2DP (...): reason=N, state truoc=N, manual=N, suspended=N, heap=..., block=...`
+và **dòng broadcast gửi S3** cũng mang đủ trường:
+`a2dp: disconnected reason=N st=N man=N susp=N rssi=N heap=... blk=...`
+(`reason=1` = `ESP_A2D_DISC_RSN_ABNORMAL`, mất tín hiệu; `susp=1` nghĩa là
+lúc rớt stream đang bị suspend — nếu thấy `susp=1` thì còn chỗ nào đó gọi
+suspend sai; `blk` < 1536 là nghen heap).
 
 ### Patch framework: buffer + hàng đợi A2DP (đã áp dụng)
 

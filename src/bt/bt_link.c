@@ -520,11 +520,14 @@ static void handle_stream_packet(const bt_link_packet_t *pkt)
             ESP_LOGW(TAG, "Stream stop packet length: %u", (unsigned)pkt->length);
             return;
         }
-        /* Dung khan cap stream Opus tu S3. */
+        /* Dung khan cap stream Opus tu S3. KHONG suspend A2DP ngay:
+         * opus_stream_stop() da lam A2DP doc toan so 0 (im lang), con
+         * AVDTP SUSPEND ngay sau khi stream vua dung de bi sink coi la loi
+         * (bad state/abort) va mot so loa ngat ket noi. De idle timer 10 s
+         * (hoac guard heap) suspend sau, khi khong con gi dang phat. */
         if (opus_stream_is_active()) {
             opus_stream_stop();
-            bt_a2dp_suspend();
-            ESP_LOGI(TAG, "Da dung Opus stream tu S3");
+            ESP_LOGI(TAG, "Da dung Opus stream tu S3 (A2DP giu nguyen, idle 10s se suspend)");
         }
         break;
     default:
@@ -767,17 +770,17 @@ static void bt_link_network_task(void *arg)
                      * sau khi test ket thuc. */
                     last_stream_active_us = now;
                 }
-                /* Het stream (OPUS_END/PCM_STOP) nhung A2DP van STREAMING
-                 * nghia la loa dang phat im lang. Giu 10 s de nhac/TTS ke
-                 * tiep resume tuc thi (khong mat 0.5-2 s bat lai stream),
-                 * qua 10 s thi suspend de loa khong "phat im lang" mai
-                 * (hao pin + giu RF). */
-                if (!s_local_audio_test && bt_a2dp_is_streaming() &&
-                    !bt_a2dp_is_suspended() &&
-                    now - last_stream_active_us >= 10 * 1000 * 1000) {
-                    ESP_LOGI(TAG, "Idle 10 s sau stream -> suspend A2DP");
-                    bt_a2dp_suspend();
-                }
+                /* KHONG tu suspend khi het stream nua: A2DP giu STREAMING va
+                 * data callback doc toan so 0 (im lang). Ly do:
+                 *  - EW90 tu ngat A2DP neu ket noi xong vai giay ma khong co
+                 *    stream (reason=1 + page timeout 0x104) -> bam connect roi
+                 *    tat/bat mic la mat loa.
+                 *  - Co ESP_COEX_BT_ST_A2DP_STREAMING phai giu de coex uu tien
+                 *    BT; suspend se nha co va burst WiFi (SSE/poll web UI) cat
+                 *    ACL.
+                 * Heap van duoc bao ve boi guard 1536 B va check_a2dp_stall.
+                 * TTS/loa tiep theo khoi can 0.5-2 s bat lai stream. */
+                (void)last_stream_active_us;
             }
         }
 
